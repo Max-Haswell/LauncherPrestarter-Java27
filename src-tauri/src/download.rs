@@ -25,6 +25,10 @@ impl Manifest {
         if feature.and_then(|v| v.parse::<u32>().ok()) != Some(JAVA_FEATURE_VERSION) {
             bail!("Server offers Java {}, but Java {JAVA_FEATURE_VERSION} is required", self.version);
         }
+        // The version becomes a part of a folder name.
+        if !self.version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)) {
+            bail!("Invalid Java version: {}", self.version);
+        }
         if self.filename.contains(['/', '\\', ':', '?', '#'])
             || !(self.filename.ends_with(".zip") || self.filename.ends_with(".tar.gz"))
         {

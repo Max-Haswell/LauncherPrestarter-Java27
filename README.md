@@ -9,7 +9,7 @@
 LaunchServer сам раздаёт по HTTP всё из папки `updates/`. Из его рабочей папки выполните:
 
 ```bash
-python3 publish-java.py --from-folder updates/jre-27.0.1.1 updates/java27
+python3 publish-java.py --from-folder updates/jre-27.0.1.1-winX64 updates/java27
 ```
 
 Скрипт лежит в `scripts/publish-java.py`, нужен Python 3.8+. Он упаковывает вашу распакованную Java (саму папку не изменяет), определяет платформу по файлу `release` и кладёт в `updates/java27` архив и файл `<платформа>.json`. Для каждой платформы нужна своя папка с Java и отдельный запуск.
@@ -17,6 +17,12 @@ python3 publish-java.py --from-folder updates/jre-27.0.1.1 updates/java27
 Без `--from-folder` скрипт скачивает Liberica 27 с JavaFX у BellSoft для всех платформ.
 
 После обновления Java запустите скрипт ещё раз. Старые архивы можно удалить вручную.
+
+## Где лежит Java у игрока
+
+Windows: `C:\Games\Haswell.Tech\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Tech` лаунчер использует для своих файлов. Java в `updates` престартер не удаляет, заменяет только папку той же версии.
+
+Linux и macOS: папка `GravitLauncherStore/updates` в пользовательских данных.
 
 ## Адрес сервера
 

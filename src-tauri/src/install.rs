@@ -1,5 +1,5 @@
 use crate::{
-    config::JAVA_FEATURE_VERSION,
+    config::java_dir_suffix,
     download::{download_file, Manifest},
     runner::java_executable_file,
 };
@@ -24,9 +24,10 @@ pub struct Installed {
     pub java_home: PathBuf,
 }
 
-fn install_dir_name(manifest: &Manifest) -> String {
-    let hash = manifest.sha256.to_ascii_lowercase();
-    format!("JRE-{JAVA_FEATURE_VERSION}-{}", &hash[..12])
+/// `updates/jre-<version without build number>-<platform>` inside the store.
+fn java_dir(store: &Path, manifest: &Manifest) -> PathBuf {
+    let version = manifest.version.split('+').next().unwrap_or_default();
+    store.join("updates").join(format!("jre-{version}-{}", java_dir_suffix()))
 }
 
 /// macOS archives keep the Java home in `Contents/Home`.
@@ -41,7 +42,7 @@ pub fn installed(store: &Path) -> Option<Installed> {
     let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
     let manifest: Manifest = serde_json::from_str(&json).ok()?;
     manifest.validate().ok()?;
-    let java_home = find_java_home(&store.join(install_dir_name(&manifest)))?;
+    let java_home = find_java_home(&java_dir(store, &manifest))?;
     Some(Installed { manifest, java_home })
 }
 
@@ -59,17 +60,16 @@ pub fn install(
     on_extract: &mut Progress,
 ) -> Result<Installed> {
     fs::create_dir_all(store)?;
-    let previous = installed(store).map(|i| install_dir_name(&i.manifest));
     let temp = store.join(format!("{TEMP_PREFIX}{}", std::process::id()));
     remove_if_exists(&temp)?;
     fs::create_dir_all(&temp)?;
 
     let result = install_from(store, &temp, base_url, manifest, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
-    let installed = result?;
-
-    cleanup(store, &install_dir_name(manifest), previous.as_deref());
-    Ok(installed)
+    if result.is_ok() {
+        cleanup(store);
+    }
+    result
 }
 
 fn install_from(
@@ -96,13 +96,18 @@ fn install_from(
         bail!("The downloaded archive does not contain a Java executable");
     }
 
-    let target = store.join(install_dir_name(manifest));
+    let target = java_dir(store, manifest);
+    fs::create_dir_all(store.join("updates"))?;
+    let replaced = temp.join("replaced");
     if target.exists() {
-        // A damaged copy of the same build: move it out of the way.
-        fs::rename(&target, temp.join("replaced"))
+        // Fails on Windows while this Java is in use, leaving it intact.
+        fs::rename(&target, &replaced)
             .context("Cannot replace the old Java. Close the launcher and the game, then retry")?;
     }
-    fs::rename(&root, &target)?;
+    if let Err(e) = fs::rename(&root, &target) {
+        let _ = fs::rename(&replaced, &target);
+        return Err(e.into());
+    }
 
     // Written last and atomically: only a complete installation is ever recorded.
     let pending = temp.join(CURRENT_FILE);
@@ -128,24 +133,18 @@ fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(path.is_dir().then_some(path))
 }
 
-/// Best-effort removal of old builds and leftovers of interrupted installations.
-fn cleanup(store: &Path, current: &str, previous: Option<&str>) {
+/// Best-effort removal of leftovers of interrupted installations.
+/// Java folders are never deleted: `updates` is shared with the launcher.
+fn cleanup(store: &Path) {
     let Ok(entries) = fs::read_dir(store) else { return };
-    let prefix = format!("JRE-{JAVA_FEATURE_VERSION}-");
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) && name != current && Some(name.as_str()) != previous {
-            // Renaming first fails on Windows while the Java is in use, so it stays intact.
-            let trash = store.join(format!("{TEMP_PREFIX}old-{name}"));
-            if fs::rename(entry.path(), &trash).is_ok() {
-                let _ = fs::remove_dir_all(trash);
-            }
-        } else if name.starts_with(TEMP_PREFIX) {
-            let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-            // Recent folders may belong to another running prestarter.
-            if age.is_some_and(|age| age > Duration::from_secs(24 * 60 * 60)) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
+        if !entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+            continue;
+        }
+        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        // Recent folders may belong to another running prestarter.
+        if age.is_some_and(|age| age > Duration::from_secs(24 * 60 * 60)) {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -273,6 +272,8 @@ mod tests {
         assert!(run(&store, body, &broken).is_err());
 
         assert_eq!(installed(&store).unwrap().manifest.sha256, first.sha256);
+        let folder = format!("updates/jre-27.0.1-{}", java_dir_suffix());
+        assert!(store.join(folder).join("bin").is_dir());
         fs::remove_dir_all(store).unwrap();
     }
 
