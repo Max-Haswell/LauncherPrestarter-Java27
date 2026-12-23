@@ -15,6 +15,8 @@ export function saveLanguage(language: Language) {
 }
 
 function errorKind(message: string) {
+    if (message.includes("No launcher inside")) return "empty";
+    if (message.includes("Launcher stopped")) return "crashed";
     if (message.includes("404")) return "missing";
     if (message.includes("Checksum") || message.includes("incomplete")) return "damaged";
     if (message.includes("Request failed")) return "offline";
@@ -27,12 +29,16 @@ const errors = {
         missing: "На сервере пока нет файлов Java.",
         damaged: "Java скачалась с ошибкой. Попробуйте ещё раз.",
         offline: "Не удалось связаться с сервером. Проверьте интернет.",
+        empty: "Java установлена, но в этом файле нет лаунчера.",
+        crashed: "Лаунчер не запустился.",
         other: "Не удалось подготовить Java.",
     },
     en: {
         missing: "The Java files are not on the server yet.",
         damaged: "Java was not downloaded correctly. Please try again.",
         offline: "Cannot reach the server. Check your internet connection.",
+        empty: "Java is installed, but this file has no launcher inside.",
+        crashed: "The launcher did not start.",
         other: "Could not prepare Java.",
     },
 };

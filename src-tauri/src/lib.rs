@@ -13,7 +13,7 @@ use tauri::{Emitter, Manager};
 use crate::{
     config::{platform, store_dir, JAVA_URL},
     download::fetch_manifest,
-    runner::relaunch_using_java,
+    runner::{check_launcher_attached, spawn_launcher, watch_start, LOG_FILE},
 };
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -66,7 +66,11 @@ fn prepare_and_launch(app: &tauri::AppHandle) -> Result<()> {
     };
 
     let _ = app.emit("running", ());
-    relaunch_using_java(&java.java_home).inspect_err(|_| install::invalidate(&store))
+    check_launcher_attached()?;
+    let log = store.join(LOG_FILE);
+    // Java that cannot even be started is downloaded again next time.
+    let child = spawn_launcher(&java.java_home, &log).inspect_err(|_| install::invalidate(&store))?;
+    watch_start(child, &log)
 }
 
 /// Limit the number of UI events, but always deliver the final one.
@@ -99,7 +103,7 @@ struct ExtractEvent {
 }
 
 /// Start the launcher without showing a window if Java is installed and up to date
-/// (or the server cannot be reached).
+/// (or the server cannot be reached). On any problem the window is shown to explain it.
 #[cfg(not(dev))]
 fn launch_without_window() -> bool {
     let Ok(store) = store_dir() else { return false };
@@ -110,12 +114,12 @@ fn launch_without_window() -> bool {
             return false;
         }
     }
-    if let Err(e) = relaunch_using_java(&java.java_home) {
-        eprintln!("{e:#}");
-        install::invalidate(&store);
-        return false;
-    }
-    true
+    let log = store.join(LOG_FILE);
+    check_launcher_attached()
+        .and_then(|()| spawn_launcher(&java.java_home, &log))
+        .and_then(|child| watch_start(child, &log))
+        .inspect_err(|e| eprintln!("{e:#}"))
+        .is_ok()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
