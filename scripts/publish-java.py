@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 """Put Liberica JRE 27 (with JavaFX) into the folder our server gives to the prestarter.
 
-Run on the LaunchServer machine, from the LaunchServer working directory:
+Run on the LaunchServer machine, from the LaunchServer working directory.
+
+Publish an unpacked Java that you already have (it is only read, never changed):
+
+    python3 publish-java.py --from-folder updates/jre-27.0.1.1 updates/java27
+
+Or download Liberica from BellSoft, checked against the published size and SHA-256:
 
     python3 publish-java.py updates/java27
 
-For every platform it stores the archive and then `<platform>.json`, after checking
-the archive against the size and SHA-256 published for the BellSoft release.
+Both store the archive first and then `<platform>.json`.
 """
 import argparse
+import gzip
 import hashlib
 import json
 import os
 import re
 import sys
+import tarfile
 import urllib.parse
 import urllib.request
+import zipfile
 
 FEATURE = 27
 API = "https://api.github.com/repos/bell-sw/Liberica/releases"
@@ -92,12 +100,102 @@ def publish(release, platform, output):
     print(f"Published {platform}: {filename}")
 
 
+def read_release_file(folder):
+    """Return the Java home inside the folder and the properties from its `release` file."""
+    for home in (folder, os.path.join(folder, "Contents", "Home")):
+        path = os.path.join(home, "release")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as file:
+                pairs = (line.strip().split("=", 1) for line in file if "=" in line)
+                return home, {key: value.strip('"') for key, value in pairs}
+    found = ", ".join(sorted(os.listdir(folder))[:20])
+    sys.exit(f"{folder} is not an unpacked Java (no `release` file). It contains: {found}")
+
+
+def folder_platform(properties):
+    system = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(properties.get("OS_NAME"))
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "aarch64"}.get(properties.get("OS_ARCH"))
+    platform = f"{system}-{arch}"
+    if platform not in PLATFORMS:
+        sys.exit("Cannot detect the platform of this Java, pass --platform")
+    return platform
+
+
+def make_archive(folder, path, extension):
+    """Pack the folder under a single `jre/` directory. Unchanged files give identical archives."""
+    if extension == "zip":
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for root, dirs, files in os.walk(folder):
+                dirs.sort()
+                for name in sorted(files):
+                    source = os.path.join(root, name)
+                    archive.write(source, "jre/" + os.path.relpath(source, folder).replace(os.sep, "/"))
+        return
+
+    def fix_mode(info):
+        # A Java copied through Windows loses the executable bits.
+        parts = info.name.split("/")
+        if info.isfile() and ("bin" in parts or parts[-1] == "jspawnhelper"):
+            info.mode |= 0o755
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        return info
+
+    with open(path, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w") as archive:
+            archive.add(folder, "jre", filter=fix_mode)
+
+
+def publish_folder(folder, output, platform=None):
+    if not os.path.isdir(folder):
+        sys.exit(f"No such folder: {folder}")
+    home, properties = read_release_file(folder)
+    version = properties.get("JAVA_VERSION", "")
+    if version_key(version)[:1] != [FEATURE]:
+        sys.exit(f"Java {FEATURE} is required, this folder has '{version}'")
+    platform = platform or folder_platform(properties)
+    java = "javaw.exe" if platform.startswith("windows") else "java"
+    if not os.path.isfile(os.path.join(home, "bin", java)):
+        sys.exit(f"bin/{java} is missing for {platform}")
+    if "javafx.controls" not in properties.get("MODULES", "").split():
+        print("WARNING: JavaFX is not listed in this Java, the launcher needs a build with JavaFX")
+
+    os.makedirs(output, exist_ok=True)
+    extension = PLATFORMS[platform]
+    temporary = os.path.join(output, f"{platform}.{extension}.part")
+    print(f"Packing {folder} for {platform}, this takes a while")
+    make_archive(folder, temporary, extension)
+
+    digest = hashlib.sha256()
+    with open(temporary, "rb") as file:
+        while chunk := file.read(1024 * 1024):
+            digest.update(chunk)
+    sha256, size = digest.hexdigest(), os.path.getsize(temporary)
+    # The checksum in the name keeps players on the old manifest from getting a different file.
+    filename = f"jre-{version}-{platform}-{sha256[:8]}.{extension}"
+    os.replace(temporary, os.path.join(output, filename))
+
+    manifest = {"version": version, "filename": filename, "size": size, "sha256": sha256}
+    write_atomically(os.path.join(output, f"{platform}.json"), json.dumps(manifest, indent=2).encode())
+    print(f"Published {platform}: {filename}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("output", help="folder served to the prestarter, e.g. updates/java27")
+    parser.add_argument("--from-folder", help="publish this unpacked Java instead of downloading")
     parser.add_argument("--version", help="BellSoft release tag, e.g. 27.0.1.1+5 (default: newest 27)")
     parser.add_argument("--platform", action="append", choices=PLATFORMS, help="default: all")
     args = parser.parse_args()
+
+    if args.from_folder:
+        if args.version or len(args.platform or []) > 1:
+            parser.error("--from-folder publishes one Java: no --version, at most one --platform")
+        output, source = os.path.realpath(args.output), os.path.realpath(args.from_folder)
+        if os.path.commonpath([output, source]) == source:
+            parser.error("the output folder must be outside the Java folder")
+        publish_folder(args.from_folder, args.output, (args.platform or [None])[0])
+        return
 
     release = find_release(args.version)
     os.makedirs(args.output, exist_ok=True)
