@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Prestarter"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "dirs-next",

@@ -13,7 +13,7 @@ use tauri::{Emitter, Manager};
 use crate::{
     config::{platform, store_dir, JAVA_URL},
     download::fetch_manifest,
-    runner::{check_launcher_attached, spawn_launcher, watch_start, LOG_FILE},
+    runner::{check_launcher_attached, spawn_launcher, LOG_FILE},
 };
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -69,8 +69,8 @@ fn prepare_and_launch(app: &tauri::AppHandle) -> Result<()> {
     check_launcher_attached()?;
     let log = store.join(LOG_FILE);
     // Java that cannot even be started is downloaded again next time.
-    let child = spawn_launcher(&java.java_home, &log).inspect_err(|_| install::invalidate(&store))?;
-    watch_start(child, &log)
+    spawn_launcher(&java.java_home, &log).inspect_err(|_| install::invalidate(&store))?;
+    Ok(())
 }
 
 /// Limit the number of UI events, but always deliver the final one.
@@ -135,7 +135,6 @@ fn launch_without_window() -> bool {
     let log = store.join(LOG_FILE);
     check_launcher_attached()
         .and_then(|()| spawn_launcher(&java.java_home, &log))
-        .and_then(|child| watch_start(child, &log))
         .inspect_err(|e| eprintln!("{e:#}"))
         .is_ok()
 }
