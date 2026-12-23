@@ -7,17 +7,16 @@ name = "Prestarter"
 version = "2.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "dirs-next",
  "flate2",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
- "thiserror 2.0.18",
  "zip",
 ]
 

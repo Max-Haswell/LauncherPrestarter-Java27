@@ -7,9 +7,14 @@ on:
         description: 'Ветка/тег для сборки'
         required: false
         default: 'rust/5.7.x'
+      java_url:
+        description: 'Адрес папки с Java 27 на нашем сервере (https://.../java27). Пусто = переменная PRESTARTER_JAVA_URL'
+        required: false
+        default: ''
 
 env:
   CARGO_TERM_COLOR: always
+  PRESTARTER_JAVA_URL: ${{ inputs.java_url || vars.PRESTARTER_JAVA_URL }}
 
 jobs:
   build:
@@ -73,6 +78,13 @@ jobs:
 
       - name: Install frontend deps
         run: yarn install --frozen-lockfile
+
+      - name: Check and test
+        if: matrix.name != 'windows-aarch64' && matrix.name != 'macos-x86_64'
+        run: |
+          yarn check:types
+          yarn build
+          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
 
       - name: Build (tauri, target ${{ matrix.target }})
         run: yarn tauri build --target ${{ matrix.target }}

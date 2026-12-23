@@ -23,8 +23,6 @@
     let speedMb: string = "";
     let percentage: number = 0;
     let totalLabel = "";
-    let done = false;
-    let running = false;
 
     const appWindow = getCurrentWindow();
     const downloadTracker = new DownloadTracker();
@@ -38,13 +36,12 @@
         try {
             console.log("Инициализация загрузки...");
             error = "";
-            done = false;
-            running = false;
+            percentage = 0;
+            totalLabel = "";
             downloadTracker.reset();
             speedMb = "";
 
-            const result = await invoke<string>(tauriCommands.startDownload);
-            console.log("Результат запуска:", result || "успешно");
+            await invoke(tauriCommands.startDownload);
         } catch (err) {
             console.error("Ошибка инициализации загрузки:", err);
             error = String(err);
@@ -52,7 +49,6 @@
         }
     }
 
-    // Добавьте async/await для обработки ошибок
     async function setupListeners() {
         try {
             await listen<DownloadProgressEvent>(
@@ -92,11 +88,7 @@
                 speedMb = "ERR";
                 error = event.payload;
             });
-            await listen(tauriEvents.running, () => {
-                running = true;
-            });
             await listen(tauriEvents.done, () => {
-                done = true;
                 close_application();
             });
         } catch (err) {
@@ -105,8 +97,9 @@
     }
 
     onMount(() => {
-        setupListeners();
-        setTimeout(startDownload, appConfig.download.initialDelay);
+        setupListeners().then(() =>
+            setTimeout(startDownload, appConfig.download.initialDelay),
+        );
     });
 </script>
 
@@ -134,6 +127,12 @@
         </div>
 
         <DownloadBlock {error} {speedMb} {percentage} {totalLabel} />
+
+        {#if error}
+            <div class="retry">
+                <button onclick={startDownload}>Повторить</button>
+            </div>
+        {/if}
     </div>
 </div>
 
@@ -179,6 +178,19 @@
                 cursor: pointer;
                 opacity: 0.7;
             }
+        }
+    }
+    .retry {
+        display: flex;
+        justify-content: center;
+        margin-top: 0.25rem;
+        button {
+            border: none;
+            border-radius: 0.4rem;
+            padding: 0.25rem 1rem;
+            background: $active;
+            color: $base;
+            cursor: pointer;
         }
     }
     .logo-container {

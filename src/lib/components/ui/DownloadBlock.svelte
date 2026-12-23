@@ -21,7 +21,7 @@
   </div>
   <ProgressBar class={error ? "errored" : ""} {percentage} />
 </div>
-{#if error !== null}
+{#if error}
     <div class="error-label">
     {error}
   </div>

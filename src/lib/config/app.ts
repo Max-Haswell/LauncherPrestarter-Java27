@@ -1,6 +1,6 @@
 export const appConfig = {
     name: "GravitLauncher Prestarter",
-    version: "1.0.0",
+    version: "2.1.0",
     download: {
         speedSamples: 30,
         initialDelay: 100

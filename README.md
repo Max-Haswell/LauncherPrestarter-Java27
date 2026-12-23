@@ -2,10 +2,32 @@
 
 Это престартер для GravitLauncher, написанный на языке Rust с использованием [tauri](https://v2.tauri.app/)
 
+Он устанавливает **только Java 27** (Liberica JRE с JavaFX) и скачивает её **только с вашего сервера**.
+
+## Java на сервере
+
+LaunchServer сам раздаёт по HTTP всё из папки `updates/`. Из его рабочей папки выполните:
+
+```bash
+python3 publish-java.py updates/java27
+```
+
+Скрипт лежит в `scripts/publish-java.py`. Он скачивает последнюю Liberica 27, проверяет SHA-256 и кладёт архивы и файлы `<платформа>.json`. Чтобы обновить Java у игроков, запустите его ещё раз. Старые архивы можно удалить вручную.
+
+## Адрес сервера
+
+Адрес задаётся при сборке переменной `PRESTARTER_JAVA_URL`, например `https://launcher.example.com/java27`. Без неё сборка не запустится. Для `http://` дополнительно нужна `PRESTARTER_ALLOW_HTTP=1`, но это небезопасно: при перехвате трафика можно подменить и Java, и контрольную сумму.
+
+В GitHub Actions задайте переменную репозитория `PRESTARTER_JAVA_URL` или поле `java_url` при запуске.
+
+## Подключение к LaunchServer
+
+Положите собранный `Prestarter.exe` в рабочую папку LaunchServer, выполните `modules load Prestarter` и `build`.
+
 ## Клонирование репозитория
 
 ```bash
-git clone -b rust/5.7.x https://github.com/GravitLauncher/LauncherPrestarter.git
+git clone -b rust/5.7.x https://github.com/Max-Haswell/LauncherPrestarter-Java27.git
 ```
 
 ## Подготовка окружения (Windows)

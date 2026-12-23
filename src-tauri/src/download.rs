@@ -1,100 +1,75 @@
-use anyhow::{anyhow, Result};
-use serde::Deserialize;
+use crate::config::JAVA_FEATURE_VERSION;
+use anyhow::{bail, Context, Result};
+use reqwest::blocking::{Client, Response};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    fs::{File},
+    fs::File,
     io::{Read, Write},
-    path::PathBuf,
+    path::Path,
+    time::Duration,
 };
 
-// BellSoft API
-#[allow(non_snake_case)]
-#[derive(Debug, Deserialize)]
-pub struct JavaRelease {
-    pub(crate) downloadUrl: String,
-    pub(crate) featureVersion: u32,
-    pub(crate) packageType: String,
-    pub(crate) version: String,
-    pub(crate) filename: String,
-    pub(crate) size: u64,
+/// Description of the Java build published on our server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    pub filename: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
-#[allow(non_snake_case)]
-#[derive(Debug, Deserialize)]
-struct GitHubTagInfo {
-    // tag: String
+impl Manifest {
+    pub fn validate(&self) -> Result<()> {
+        let feature = self.version.split(['.', '+', '-', '_']).next();
+        if feature.and_then(|v| v.parse::<u32>().ok()) != Some(JAVA_FEATURE_VERSION) {
+            bail!("Server offers Java {}, but Java {JAVA_FEATURE_VERSION} is required", self.version);
+        }
+        if self.filename.contains(['/', '\\', ':', '?', '#'])
+            || !(self.filename.ends_with(".zip") || self.filename.ends_with(".tar.gz"))
+        {
+            bail!("Invalid Java archive name: {}", self.filename);
+        }
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("Invalid SHA-256 in Java manifest");
+        }
+        Ok(())
+    }
 }
 
-pub fn get_platform_name() -> &'static str {
-
-    #[cfg(target_os = "windows")]
-    return "windows";
-
-    #[cfg(target_os = "linux")]
-    return "linux";
-
-    #[cfg(target_os = "macos")]
-    return "macos";
+fn get(url: &str, timeout: Option<Duration>) -> Result<Response> {
+    let mut builder = Client::builder().connect_timeout(Duration::from_secs(5));
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    // Without an explicit timeout the blocking client limits every single read to 30 seconds.
+    builder
+        .build()?
+        .get(url)
+        .send()
+        .and_then(Response::error_for_status)
+        .with_context(|| format!("Request failed: {url}"))
 }
 
-pub fn get_package_type() -> &'static str {
-
-    #[cfg(target_os = "windows")]
-    return "zip";
-
-    #[cfg(target_family = "unix")]
-    return "tar.gz";
+pub fn fetch_manifest(base_url: &str, platform: &str, timeout: Duration) -> Result<Manifest> {
+    let url = format!("{base_url}/{platform}.json");
+    let manifest: Manifest = serde_json::from_reader(get(&url, Some(timeout))?)
+        .with_context(|| format!("Invalid Java manifest: {url}"))?;
+    manifest.validate()?;
+    Ok(manifest)
 }
 
-pub fn get_arch_name() -> &'static str {
-
-    #[cfg(target_arch = "x86_64")]
-    return "x86";
-
-    #[cfg(target_arch = "aarch64")]
-    return "aarch64";
-}
-
-pub fn get_arch_name_v2() -> &'static str {
-
-    #[cfg(target_arch = "x86_64")]
-    return "amd64";
-
-    #[cfg(target_arch = "aarch64")]
-    return "aarch64";
-}
-
-pub fn fetch_latest_release() -> Result<JavaRelease> {
-    fetch_latest_release_from_api().or_else(|_| Ok(fetch_emergency_release()))
-}
-
-fn fetch_latest_release_from_api() -> Result<JavaRelease> {
-    let url = format!("https://api.bell-sw.com/v1/liberica/releases?version-modifier=latest&version-feature=25&bitness=64&os={}&arch={}&package-type={}&bundle-type=jre-full",
-        get_platform_name(), get_arch_name(), get_package_type());
-    let resp = reqwest::blocking::get(&url).map_err(|e| {
-        anyhow!("Request failed for {}: {:?}", url, e)
-    })?.error_for_status()?;
-    let releases: Vec<JavaRelease> = serde_json::from_reader(resp)?;
-
-    releases.into_iter().next().ok_or_else(|| anyhow!("No releases found"))
-}
-
-fn fetch_emergency_release() -> JavaRelease {
-    JavaRelease { downloadUrl: format!("https://github.com/bell-sw/Liberica/releases/download/25+37/bellsoft-jre25+37-{}-{}-full.{}", get_platform_name(),
-    get_arch_name_v2(),
-    get_package_type()),
-    packageType: get_package_type().to_owned(),
-    featureVersion: 25, version: "25+37".to_owned(), filename: format!("bellsoft-jre25+37-{}-{}-full.{}", get_platform_name(), get_arch_name_v2(), get_package_type()), size: 117540219 }
-}
-
-pub type ProgressCallback = dyn Fn(u64, u64);
-
-/// Download the file and report progress through the callback.
-pub fn download_file(url: &str, dest: &PathBuf, total_size: u64, progress: &ProgressCallback) -> Result<()> {
-    let mut response = reqwest::blocking::get(url).map_err(|e| {
-    anyhow!("Download failed for {}: {:?}", url, e)
-})?.error_for_status()?;
+/// Download the archive and verify its size and checksum.
+pub fn download_file(
+    base_url: &str,
+    manifest: &Manifest,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    let mut response = get(&format!("{base_url}/{}", manifest.filename), None)?;
     let mut file = File::create(dest)?;
-    let mut buffer = [0; 8192];
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
     let mut downloaded: u64 = 0;
 
     loop {
@@ -102,10 +77,20 @@ pub fn download_file(url: &str, dest: &PathBuf, total_size: u64, progress: &Prog
         if n == 0 {
             break;
         }
-        file.write_all(&buffer[..n])?;
         downloaded += n as u64;
-        progress(downloaded, total_size);
+        if downloaded > manifest.size {
+            bail!("Downloaded file is larger than expected");
+        }
+        file.write_all(&buffer[..n])?;
+        hasher.update(&buffer[..n]);
+        progress(downloaded, manifest.size);
     }
 
+    if downloaded != manifest.size {
+        bail!("Download is incomplete: {downloaded} of {} bytes", manifest.size);
+    }
+    if !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(&manifest.sha256) {
+        bail!("Checksum mismatch: the downloaded Java archive is damaged");
+    }
     Ok(())
 }

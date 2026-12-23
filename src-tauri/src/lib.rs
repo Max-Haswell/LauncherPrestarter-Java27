@@ -1,145 +1,83 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-
-
 mod config;
 mod download;
-mod extract;
+mod install;
 mod runner;
 
-use download::download_file;
-use extract::extract_zip;
+use anyhow::Result;
 use std::{
-    fs::{self, File},
-    path::PathBuf,
-    sync::{atomic::AtomicU64, Arc},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
-use tauri::Emitter;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::{
-    config::{is_java_outdated, load_version_info, target_dir}, download::fetch_latest_release, extract::extract_tar_gz, runner::relaunch_using_java
+    config::{platform, store_dir, JAVA_URL},
+    download::fetch_manifest,
+    runner::relaunch_using_java,
 };
+
+static BUSY: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 fn start_download(app_handle: tauri::AppHandle) -> Result<(), String> {
-    // We'll spawn a background thread
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
     std::thread::spawn(move || {
-        let arc_handle = Arc::new(app_handle);
-        let handle = arc_handle.clone();
-        let last_update_time = AtomicU64::new(0);
-        let emit_progress = move |downloaded: u64, total: u64| {
-            let current_time = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            // Prevent event spam (300ms cooldown)
-            if current_time > last_update_time.load(std::sync::atomic::Ordering::Relaxed) + 300 {
-                let _ = handle.emit("download-progress", ProgressEvent { downloaded, total });
-            }
+        let result = prepare_and_launch(&app_handle);
+        BUSY.store(false, Ordering::SeqCst);
+        let _ = match result {
+            Ok(()) => app_handle.emit("done", ()),
+            Err(e) => app_handle.emit("error", format!("{e:#}")),
         };
+    });
+    Ok(())
+}
 
-        let handle = arc_handle.clone();
-        let emit_extract = move |processed: u64, total: u64| {
-            let _ = handle.emit("extract-progress", ExtractEvent { processed, total });
-        };
+fn prepare_and_launch(app: &tauri::AppHandle) -> Result<()> {
+    let store = store_dir()?;
+    let current = install::installed(&store);
 
-        let handle = arc_handle.clone();
-        let release = match fetch_latest_release() {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = handle.emit("error", e.to_string());
-                return;
-            }
-        };
-        let handle = arc_handle.clone();
-        let appdata_dir = match target_dir() {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = handle.emit("error", e.to_string());
-                return;
-            }
-        };
-        let jdk_dir = appdata_dir.join(format!("JRE-{}", release.featureVersion));
-        let zip_path = appdata_dir.join(&release.filename);
-
-        let handle = arc_handle.clone();
-        match fs::create_dir_all(&appdata_dir) {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = handle.emit("error", e.to_string());
-                return;
-            }
+    let update = fetch_manifest(JAVA_URL, &platform(), Duration::from_secs(20)).and_then(|manifest| {
+        match install::installed(&store) {
+            Some(java) if java.manifest.sha256.eq_ignore_ascii_case(&manifest.sha256) => Ok(java),
+            _ => install::install(
+                &store,
+                JAVA_URL,
+                &manifest,
+                &mut throttled(|downloaded, total| {
+                    let _ = app.emit("download-progress", ProgressEvent { downloaded, total });
+                }),
+                &mut throttled(|processed, total| {
+                    let _ = app.emit("extract-progress", ExtractEvent { processed, total });
+                }),
+            ),
         }
-
-        let handle = arc_handle.clone();
-        match config::save_version_info(&release.version, release.featureVersion) {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = handle.emit("error", e.to_string());
-                return;
-            }
-        }
-
-        let handle = arc_handle.clone();
-        if let Err(e) = download_file(
-            &release.downloadUrl,
-            &zip_path,
-            release.size,
-            &emit_progress,
-        ) {
-            let _ = handle.emit("error", e.to_string());
-            return;
-        }
-
-        let handle = arc_handle.clone();
-        if release.packageType == "tar.gz" {
-            if let Err(e) = extract_tar_gz(&zip_path, &jdk_dir, &emit_extract, true) {
-                let _ = handle.emit("error", e.to_string());
-                return;
-            }
-        } else {
-            if let Err(e) = extract_zip(&zip_path, &jdk_dir, &emit_extract, true) {
-                let _ = handle.emit("error", e.to_string());
-                return;
-            }
-        }
-        
-        // Remove zip
-        if let Err(e) = fs::remove_file(&zip_path) {
-            let _ = handle.emit("error", e.to_string());
-            return;
-        }
-
-        // Save extracted mark
-        {
-            let handle = arc_handle.clone();
-            match File::create(&jdk_dir.join("success-extracted-mark")) {
-                Ok(_) => {}
-                Err(e) => {
-                    let _ = handle.emit("error", e.to_string());
-                    return;
-                }
-            }
-        }
-
-        let handle = arc_handle.clone();
-        let _ = handle.emit("running", ());
-
-        let handle = arc_handle.clone();
-        match relaunch_using_java(&jdk_dir) {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = handle.emit("error", e.to_string());
-                return;
-            }
-        }
-
-        let handle = arc_handle.clone();
-        let _ = handle.emit("done", ());
     });
 
-    Ok(())
+    // If the update is impossible, the Java we already have is better than nothing.
+    let java = match (update, current) {
+        (Ok(java), _) => java,
+        (Err(e), Some(java)) => {
+            eprintln!("Java update failed, using the installed one: {e:#}");
+            java
+        }
+        (Err(e), None) => return Err(e),
+    };
+
+    let _ = app.emit("running", ());
+    relaunch_using_java(&java.java_home).inspect_err(|_| install::invalidate(&store))
+}
+
+/// Limit the number of UI events, but always deliver the final one.
+fn throttled(mut emit: impl FnMut(u64, u64)) -> impl FnMut(u64, u64) {
+    let mut last: Option<Instant> = None;
+    move |done, total| {
+        if done >= total || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
+            last = Some(Instant::now());
+            emit(done, total);
+        }
+    }
 }
 
 #[tauri::command]
@@ -160,33 +98,31 @@ struct ExtractEvent {
     total: u64,
 }
 
+/// Start the launcher without showing a window if Java is installed and up to date
+/// (or the server cannot be reached).
+#[cfg(not(dev))]
+fn launch_without_window() -> bool {
+    let Ok(store) = store_dir() else { return false };
+    let Some(java) = install::installed(&store) else { return false };
 
-
-fn check_java_ready() -> Option<PathBuf> {
-    let config = load_version_info().ok()??;
-    let java_dir = target_dir().ok()?.join(format!("JRE-{}", config.java_feature_version));
-    if is_java_outdated(&config) {
-        return None;
+    if let Ok(latest) = fetch_manifest(JAVA_URL, &platform(), Duration::from_secs(5)) {
+        if !latest.sha256.eq_ignore_ascii_case(&java.manifest.sha256) {
+            return false;
+        }
     }
-    if !java_dir.join("success-extracted-mark").exists() {
-        return None;
+    if let Err(e) = relaunch_using_java(&java.java_home) {
+        eprintln!("{e:#}");
+        install::invalidate(&store);
+        return false;
     }
-    Some(java_dir)
+    true
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    {
-        #[cfg(not(dev))]
-        if let Some(java_path) = check_java_ready() {
-            match relaunch_using_java(&java_path) {
-                Ok(_) => {},
-                Err(e) => {
-                    println!("{}", e.to_string());
-                },
-            }
-            return;
-        }
+    #[cfg(not(dev))]
+    if launch_without_window() {
+        return;
     }
 
     #[cfg(target_family = "unix")]

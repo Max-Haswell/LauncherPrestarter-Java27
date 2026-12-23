@@ -56,6 +56,8 @@ export class DownloadTracker {
         this.lastProgress = 0;
         this.lastTimestamp = Date.now();
         this.speedSamples = [];
+        this.lastDisplayedSpeed = 0;
+        this.lastUpdateTime = 0;
     }
 
     private formatSpeed(speed: number): string {
