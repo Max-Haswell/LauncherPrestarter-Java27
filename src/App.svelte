@@ -7,34 +7,28 @@
     import "$lib/assets/css/global.css";
     import logo from "$lib/assets/images/logo.png";
     import ProgressBar from "$lib/components/ui/ProgressBar.svelte";
+    import { initialLanguage, languages, saveLanguage, texts, type Language, type Stage } from "$lib/i18n";
 
-    type Stage = "check" | "download" | "extract" | "launch";
+    let language = $state<Language>(initialLanguage());
+    const t = $derived(texts[language]);
 
-    const titles: Record<Stage, string> = {
-        check: "Проверка обновлений...",
-        download: "Загрузка Java 27...",
-        extract: "Распаковка Java 27...",
-        launch: "Запуск лаунчера...",
-    };
+    function selectLanguage(next: Language) {
+        language = next;
+        saveLanguage(next);
+    }
+
+    $effect(() => {
+        document.documentElement.lang = language;
+    });
 
     let stage = $state<Stage>("check");
     let percent = $state<number | null>(null);
-    let details = $state("");
+    let downloaded = $state<{ done: number; total: number; speed: number } | null>(null);
     let error = $state("");
 
     // Download speed, averaged over at least half a second
     let sample = { time: 0, bytes: 0 };
-    let speed = "";
-
-    /** A plain explanation for the player; the technical text is shown below it. */
-    function explain(message: string): string {
-        if (message.includes("404")) return "На сервере пока нет файлов Java.";
-        if (message.includes("Checksum") || message.includes("incomplete"))
-            return "Java скачалась с ошибкой. Попробуйте ещё раз.";
-        if (message.includes("Request failed"))
-            return "Не удалось связаться с сервером. Проверьте интернет.";
-        return "Не удалось подготовить Java.";
-    }
+    let speed = 0;
 
     // The HTTP library repeats the address at the end of its messages
     const shorten = (message: string) => message.replace(/ for url \([^)]*\)/, "");
@@ -46,7 +40,9 @@
     async function startDownload() {
         stage = "check";
         percent = null;
-        details = error = speed = "";
+        downloaded = null;
+        error = "";
+        speed = 0;
         sample = { time: performance.now(), bytes: 0 };
         try {
             await invoke("start_download");
@@ -57,25 +53,24 @@
 
     async function setupListeners() {
         await listen<{ downloaded: number; total: number }>("download-progress", ({ payload }) => {
-            const { downloaded, total } = payload;
             const seconds = (performance.now() - sample.time) / 1000;
             if (seconds >= 0.5) {
-                speed = ` · ${((downloaded - sample.bytes) / seconds / 1_000_000).toFixed(1)} МБ/с`;
-                sample = { time: performance.now(), bytes: downloaded };
+                speed = (payload.downloaded - sample.bytes) / seconds / 1_000_000;
+                sample = { time: performance.now(), bytes: payload.downloaded };
             }
             stage = "download";
-            percent = toPercent(downloaded, total);
-            details = `${megabytes(downloaded)} / ${megabytes(total)} МБ${speed}`;
+            percent = toPercent(payload.downloaded, payload.total);
+            downloaded = { done: payload.downloaded, total: payload.total, speed };
         });
         await listen<{ processed: number; total: number }>("extract-progress", ({ payload }) => {
             stage = "extract";
             percent = toPercent(payload.processed, payload.total);
-            details = "";
+            downloaded = null;
         });
         await listen("running", () => {
             stage = "launch";
             percent = 100;
-            details = "";
+            downloaded = null;
         });
         await listen<string>("error", ({ payload }) => (error = payload));
         await listen("done", () => invoke("close_app"));
@@ -87,9 +82,17 @@
 </script>
 
 <main data-tauri-drag-region>
+    <div class="languages" role="group" aria-label={t.language}>
+        {#each languages as code}
+            <button class="mc-button" aria-pressed={language === code} onclick={() => selectLanguage(code)}>
+                {code.toUpperCase()}
+            </button>
+        {/each}
+    </div>
+
     <nav>
-        <button class="mc-button" aria-label="Свернуть" onclick={() => getCurrentWindow().minimize()}>_</button>
-        <button class="mc-button" aria-label="Закрыть" onclick={() => invoke("close_app")}>X</button>
+        <button class="mc-button" aria-label={t.minimize} onclick={() => getCurrentWindow().minimize()}>_</button>
+        <button class="mc-button" aria-label={t.close} onclick={() => invoke("close_app")}>X</button>
     </nav>
 
     <header data-tauri-drag-region>
@@ -103,14 +106,19 @@
     <section>
         {#if error}
             <div class="error" role="alert">
-                <strong>{explain(error)}</strong>
+                <strong>{t.explain(error)}</strong>
                 <small>{shorten(error)}</small>
             </div>
-            <button class="mc-button retry" onclick={startDownload}>Повторить</button>
+            <button class="mc-button retry" onclick={startDownload}>{t.retry}</button>
         {:else}
             <div class="status">
-                <span>{titles[stage]}</span>
-                <small>{details}</small>
+                <span>{t.stages[stage]}</span>
+                <small>
+                    {#if downloaded}
+                        {megabytes(downloaded.done)} / {megabytes(downloaded.total)} {t.mb}
+                        {#if downloaded.speed > 0}· {downloaded.speed.toFixed(1)} {t.mbps}{/if}
+                    {/if}
+                </small>
             </div>
             <ProgressBar {percent} />
         {/if}
@@ -129,6 +137,27 @@
             radial-gradient(ellipse at 50% 30%, rgb(123 43 168 / 35%), rgb(0 0 0 / 60%)),
             url("$lib/assets/images/dirt.svg");
         image-rendering: pixelated;
+    }
+
+    .languages {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        display: flex;
+    }
+
+    .languages button {
+        width: 34px;
+        height: 28px;
+        font-size: 15px;
+    }
+
+    .languages button[aria-pressed="true"] {
+        background: #7b2ba8;
+        box-shadow:
+            inset 2px 2px 0 #4d156e,
+            inset -2px -2px 0 #b864e0;
+        color: #ffff9e;
     }
 
     nav {
