@@ -84,6 +84,24 @@ fn throttled(mut emit: impl FnMut(u64, u64)) -> impl FnMut(u64, u64) {
     }
 }
 
+/// Language shared with the launcher: a plain `ru`, `en`, ... in the game folder.
+const LANGUAGE_FILE: &str = "language.txt";
+
+#[tauri::command]
+fn get_language() -> Option<String> {
+    let text = std::fs::read_to_string(store_dir().ok()?.join(LANGUAGE_FILE)).ok()?;
+    // Notepad may add a byte order mark.
+    Some(text.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
+}
+
+#[tauri::command]
+fn set_language(language: String) -> Result<(), String> {
+    let store = store_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&store)
+        .and_then(|()| std::fs::write(store.join(LANGUAGE_FILE), language))
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn close_app(app_handle: tauri::AppHandle) -> Result<(), String> {
     app_handle.exit(0);
@@ -141,7 +159,7 @@ pub fn run() {
             window.show().unwrap();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_download, close_app])
+        .invoke_handler(tauri::generate_handler![start_download, close_app, get_language, set_language])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -7,7 +7,7 @@
     import "$lib/assets/css/global.css";
     import logo from "$lib/assets/images/logo.png";
     import ProgressBar from "$lib/components/ui/ProgressBar.svelte";
-    import { initialLanguage, languages, saveLanguage, texts, type Language, type Stage } from "$lib/i18n";
+    import { fromSharedLanguage, initialLanguage, languages, saveLanguage, texts, type Language, type Stage } from "$lib/i18n";
 
     let language = $state<Language>(initialLanguage());
     const t = $derived(texts[language]);
@@ -15,6 +15,16 @@
     function selectLanguage(next: Language) {
         language = next;
         saveLanguage(next);
+        invoke("set_language", { language: next }).catch(console.error);
+    }
+
+    /** The language may have been changed in the launcher since the last run. */
+    async function loadLanguage() {
+        const shared = fromSharedLanguage(await invoke("get_language").catch(() => null));
+        if (shared) {
+            language = shared;
+            saveLanguage(shared);
+        }
     }
 
     $effect(() => {
@@ -77,6 +87,7 @@
     }
 
     onMount(() => {
+        loadLanguage();
         setupListeners().then(startDownload);
     });
 </script>

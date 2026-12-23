@@ -4,6 +4,12 @@ export type Stage = "check" | "download" | "extract" | "launch";
 
 const STORAGE_KEY = "language";
 
+/** The language chosen in the launcher or here. Languages without a translation get the closest one. */
+export function fromSharedLanguage(code: unknown): Language | undefined {
+    if (typeof code !== "string" || !code) return undefined;
+    return ["ru", "uk", "be"].includes(code) ? "ru" : "en";
+}
+
 /** The player's earlier choice, otherwise the language of the system. */
 export function initialLanguage(): Language {
     const saved = localStorage.getItem(STORAGE_KEY);

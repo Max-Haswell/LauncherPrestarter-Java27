@@ -22,6 +22,10 @@ python3 publish-java.py --from-folder updates/jre-27.0.1.1-winX64 updates/java27
 
 **Важно:** нужна сборка Java с JavaFX (архив Liberica с `-full` в названии), без неё лаунчер не запускается.
 
+## Язык
+
+Престартер и лаунчер могут использовать общий файл `C:\Games\Haswell.Test\language.txt` с кодом языка (`ru`, `en`, `uk`, `be`, `pl`). Престартер читает его при открытии окна и записывает при нажатии `RU / EN`. Лаунчеру нужна такая же поддержка в `LauncherRuntime-Java27`.
+
 ## Где лежит Java у игрока
 
 Windows: `C:\Games\Haswell.Test\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Test` лаунчер использует для своих файлов. Java в `updates` престартер не удаляет, заменяет только папку той же версии.
