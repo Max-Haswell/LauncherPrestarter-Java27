@@ -1,30 +1,68 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
-
-  export let percentage: number = 0;
-
-  onDestroy(() => (percentage = 0));
+    let { percent }: { percent: number | null } = $props();
 </script>
 
-<div class={"progress-bar " + ($$restProps.class || "")}>
-  <div style="width: {percentage}%; height: 100%;"></div>
+<div
+    class="bar"
+    role="progressbar"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    aria-valuenow={percent ?? undefined}
+>
+    {#if percent === null}
+        <div class="fill waiting"></div>
+    {:else}
+        <div class="fill" style:width="{percent}%"></div>
+        <span>{percent}%</span>
+    {/if}
 </div>
 
-<style lang="scss">
-  .progress-bar {
-    width: 24rem;
-    height: 30px;
-    background: $base;
-    border-radius: 0px 0.4rem 0.4rem 0px;
-    box-shadow: 0.4rem 0rem 0.5rem 0.2rem $shadow;
-    overflow: hidden;
-    position: relative;
-    > div {
-      background: $progressbar;
-      transition: width 0.5s cubic-bezier(0.22, 0.61, 0.36, 1);
+<style>
+    .bar {
+        position: relative;
+        height: 34px;
+        border: 3px solid #000;
+        background: #1c1c1c;
+        box-shadow:
+            inset 3px 3px 0 #0a0a0a,
+            0 0 0 2px #6d6d6d;
+        overflow: hidden;
     }
-    &.errored {
-      background: $error;
+
+    .fill {
+        height: 100%;
+        background: #5cbf2a;
+        box-shadow:
+            inset 0 4px 0 #a4f06a,
+            inset 0 -5px 0 #357a14;
     }
-  }
+
+    /* Splits the bar into blocks, like the experience bar */
+    .bar::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: repeating-linear-gradient(90deg, transparent 0 14px, rgb(0 0 0 / 45%) 14px 16px);
+    }
+
+    .waiting {
+        width: 25%;
+        animation: slide 1.4s steps(20) infinite alternate;
+    }
+
+    @keyframes slide {
+        to {
+            transform: translateX(300%);
+        }
+    }
+
+    span {
+        position: absolute;
+        inset: 0;
+        z-index: 1;
+        display: grid;
+        place-items: center;
+        font-size: 22px;
+        text-shadow: 2px 2px 0 #000;
+    }
 </style>

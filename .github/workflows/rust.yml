@@ -11,6 +11,10 @@ on:
         description: 'Адрес папки с Java 27 на нашем сервере (https://.../java27). Пусто = переменная PRESTARTER_JAVA_URL'
         required: false
         default: ''
+      release_tag:
+        description: 'Опубликовать релиз с этим тегом (например v1). Пусто = только сборка'
+        required: false
+        default: ''
 
 env:
   CARGO_TERM_COLOR: always
@@ -119,3 +123,41 @@ jobs:
         with:
           name: all-platforms-builds
           path: all-platforms-builds.zip
+
+  # macOS runners are not always available, so only Windows and Linux are required for a release.
+  release:
+    needs: build
+    if: ${{ !cancelled() && inputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-builds
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          case "$PRESTARTER_JAVA_URL" in
+            *.invalid*|*example.com*) echo "Refusing to release with a test server address"; exit 1 ;;
+          esac
+          mkdir release
+          cp all-builds/prestarter-windows-x86_64/Prestarter.exe release/Prestarter.exe
+          cp all-builds/prestarter-windows-aarch64/Prestarter.exe release/Prestarter-arm64.exe
+          cp all-builds/prestarter-linux-x86_64/Prestarter release/Prestarter-linux-x86_64
+          for arch in x86_64 aarch64; do
+            file="all-builds/prestarter-macos-$arch/Prestarter"
+            if [ -f "$file" ]; then cp "$file" "release/Prestarter-macos-$arch"; fi
+          done
+          cp scripts/publish-java.py release/
+          (cd release && sha256sum * > SHA256SUMS.txt)
+          gh release create "$TAG" release/* --target "$(git rev-parse HEAD)" --title "Haswell Prestarter $TAG" \
+            --notes "Java 27. Сервер Java: $PRESTARTER_JAVA_URL"

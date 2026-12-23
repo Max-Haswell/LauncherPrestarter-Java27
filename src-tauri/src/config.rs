@@ -29,7 +29,7 @@ pub fn java_dir_suffix() -> String {
 /// On Windows the launcher keeps its files in `C:\Games\<project>`, and Java lives there too.
 #[cfg(windows)]
 pub fn store_dir() -> Result<PathBuf> {
-    Ok(PathBuf::from(r"C:\Games\Haswell.Tech"))
+    Ok(PathBuf::from(r"C:\Games\Haswell.Test"))
 }
 
 #[cfg(not(windows))]

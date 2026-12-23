@@ -1,5 +1,7 @@
 # LauncherPrestarter
 
+![Окно престартера](docs/screenshot.png)
+
 Это престартер для GravitLauncher, написанный на языке Rust с использованием [tauri](https://v2.tauri.app/)
 
 Он устанавливает **только Java 27** (Liberica JRE с JavaFX) и скачивает её **только с вашего сервера**.
@@ -20,7 +22,7 @@ python3 publish-java.py --from-folder updates/jre-27.0.1.1-winX64 updates/java27
 
 ## Где лежит Java у игрока
 
-Windows: `C:\Games\Haswell.Tech\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Tech` лаунчер использует для своих файлов. Java в `updates` престартер не удаляет, заменяет только папку той же версии.
+Windows: `C:\Games\Haswell.Test\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Test` лаунчер использует для своих файлов. Java в `updates` престартер не удаляет, заменяет только папку той же версии.
 
 Linux и macOS: папка `GravitLauncherStore/updates` в пользовательских данных.
 
@@ -56,7 +58,7 @@ yarn
 
 ## Отладка и сборка
 
-Выполните `yarn tauri dev` что бы запустить престартер в режиме отладки. Престартер всегда в таком случае будет показывать окно скачки (для удобства отладки). Если вам необходимо что бы престартер не начинал скачивание Java, закомментируйте строчку `setTimeout(startDownload, appConfig.download.initialDelay);` в `src/App.svelte`. Не забудьте потом вернуть эту строчку обратно!
+Выполните `yarn tauri dev`, чтобы запустить престартер в режиме отладки (окно показывается всегда).
 
 Выполните `yarn tauri build` для сборки итогового exe файла. Он будет лежать в `src-tauri/target/release`
 
@@ -83,7 +85,7 @@ yarn
 
 ### Смена иконки
 
-Логотип, отображаемый внутри приложения находится в `src/lib/assets/images/logo.svg`
+Логотип, отображаемый внутри приложения находится в `src/lib/assets/images/logo.png`
 
 Для замены лого в панели задач выполните команду
 
