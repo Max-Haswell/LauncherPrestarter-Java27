@@ -11,6 +11,10 @@ on:
         description: 'Адрес папки с Java 27 на нашем сервере (https://.../java27). Пусто = переменная PRESTARTER_JAVA_URL'
         required: false
         default: ''
+      allow_http:
+        description: 'Разрешить адрес http:// (небезопасно)'
+        type: boolean
+        default: false
       release_tag:
         description: 'Опубликовать релиз с этим тегом (например v1). Пусто = только сборка'
         required: false
@@ -19,6 +23,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   PRESTARTER_JAVA_URL: ${{ inputs.java_url || vars.PRESTARTER_JAVA_URL }}
+  PRESTARTER_ALLOW_HTTP: ${{ inputs.allow_http && '1' || '' }}
 
 jobs:
   build:
