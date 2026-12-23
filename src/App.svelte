@@ -26,6 +26,19 @@
     let sample = { time: 0, bytes: 0 };
     let speed = "";
 
+    /** A plain explanation for the player; the technical text is shown below it. */
+    function explain(message: string): string {
+        if (message.includes("404")) return "На сервере пока нет файлов Java.";
+        if (message.includes("Checksum") || message.includes("incomplete"))
+            return "Java скачалась с ошибкой. Попробуйте ещё раз.";
+        if (message.includes("Request failed"))
+            return "Не удалось связаться с сервером. Проверьте интернет.";
+        return "Не удалось подготовить Java.";
+    }
+
+    // The HTTP library repeats the address at the end of its messages
+    const shorten = (message: string) => message.replace(/ for url \([^)]*\)/, "");
+
     const megabytes = (bytes: number) => (bytes / 1_000_000).toFixed(0);
     const toPercent = (done: number, total: number) =>
         total > 0 ? Math.min(Math.floor((done / total) * 100), 100) : 0;
@@ -82,14 +95,17 @@
     <header data-tauri-drag-region>
         <img data-tauri-drag-region src={logo} alt="" />
         <div data-tauri-drag-region>
-            <h1 data-tauri-drag-region>HASWELL</h1>
+            <h1 data-tauri-drag-region>Haswell.Test</h1>
             <p data-tauri-drag-region>Minecraft Launcher</p>
         </div>
     </header>
 
     <section>
         {#if error}
-            <p class="error" role="alert">{error}</p>
+            <div class="error" role="alert">
+                <strong>{explain(error)}</strong>
+                <small>{shorten(error)}</small>
+            </div>
             <button class="mc-button retry" onclick={startDownload}>Повторить</button>
         {:else}
             <div class="status">
@@ -131,6 +147,7 @@
 
     header {
         flex: 1;
+        min-height: 0;
         display: flex;
         align-items: center;
         justify-content: center;
@@ -139,17 +156,17 @@
     }
 
     img {
-        width: 104px;
-        height: 104px;
+        width: 92px;
+        height: 92px;
         image-rendering: auto;
         filter: drop-shadow(5px 5px 0 rgb(0 0 0 / 55%));
     }
 
     h1 {
         font-family: "Pixelify Sans", monospace;
-        font-size: 52px;
+        font-size: 44px;
         line-height: 1;
-        letter-spacing: 3px;
+        letter-spacing: 1px;
         text-shadow:
             3px 3px 0 #7b2ba8,
             6px 6px 0 #000;
@@ -162,9 +179,11 @@
         text-shadow: 2px 2px 0 #000;
     }
 
+    /* Grows with the error text, so that it never needs scrolling */
     section {
-        height: 108px;
-        padding: 14px 20px 18px;
+        flex-shrink: 0;
+        min-height: 108px;
+        padding: 12px 20px 14px;
         border-top: 3px solid #000;
         background: rgb(0 0 0 / 55%);
         display: flex;
@@ -187,14 +206,26 @@
         color: #cfcfcf;
     }
 
+    /* A regular font: long messages are hard to read in the pixel one */
     .error {
-        max-height: 40px;
-        overflow-y: auto;
-        color: #ff6b6b;
-        font-size: 15px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        line-height: 1.35;
         text-align: center;
         overflow-wrap: anywhere;
         user-select: text;
+    }
+
+    .error strong {
+        color: #ff8a8a;
+        font-size: 14px;
+    }
+
+    .error small {
+        color: #cfcfcf;
+        font-size: 11px;
     }
 
     .retry {

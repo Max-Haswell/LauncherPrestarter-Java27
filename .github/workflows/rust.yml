@@ -164,5 +164,5 @@ jobs:
           done
           cp scripts/publish-java.py release/
           (cd release && sha256sum * > SHA256SUMS.txt)
-          gh release create "$TAG" release/* --target "$(git rev-parse HEAD)" --title "Haswell Prestarter $TAG" \
+          gh release create "$TAG" release/* --target "$(git rev-parse HEAD)" --title "Haswell.Test Prestarter $TAG" \
             --notes "Java 27. Сервер Java: $PRESTARTER_JAVA_URL"

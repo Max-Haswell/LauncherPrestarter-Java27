@@ -1,7 +1,7 @@
 [package]
 name = "Prestarter"
-version = "1.0.0"
-description = "A Tauri App"
+version = "2.0.0"
+description = "Haswell.Test Launcher"
 authors = ["Gravita", "microwin7"]
 edition = "2021"
 
