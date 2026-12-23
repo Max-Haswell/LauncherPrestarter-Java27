@@ -1,6 +1,6 @@
 [package]
 name = "Prestarter"
-version = "3.0.0"
+version = "4.0.0"
 description = "Haswell.Test Launcher"
 authors = ["Gravita", "microwin7"]
 edition = "2021"

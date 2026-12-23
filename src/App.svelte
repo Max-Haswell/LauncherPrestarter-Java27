@@ -149,7 +149,7 @@
     .languages button {
         width: 34px;
         height: 28px;
-        font-size: 15px;
+        font-size: 13px;
     }
 
     .languages button[aria-pressed="true"] {
@@ -192,20 +192,18 @@
     }
 
     h1 {
-        font-family: "Pixelify Sans", monospace;
-        font-size: 44px;
+        font-size: 42px;
         line-height: 1;
-        letter-spacing: 1px;
-        text-shadow:
-            3px 3px 0 #7b2ba8,
-            6px 6px 0 #000;
+        letter-spacing: 0;
+        text-shadow: 3px 3px 0 #000;
+        font-weight: 800;
     }
 
     header p {
         margin-top: 10px;
         color: #ffb52e;
-        font-size: 18px;
-        text-shadow: 2px 2px 0 #000;
+        font-size: 17px;
+        text-shadow: 1px 1px 0 #000;
     }
 
     /* Grows with the error text, so that it never needs scrolling */
@@ -226,21 +224,19 @@
         justify-content: space-between;
         align-items: baseline;
         gap: 12px;
-        font-size: 19px;
-        text-shadow: 2px 2px 0 #000;
+        font-size: 16px;
+        text-shadow: 1px 1px 0 #000;
     }
 
     small {
-        font-size: 16px;
-        color: #cfcfcf;
+        font-size: 14px;
+        color: #fff;
     }
 
-    /* A regular font: long messages are hard to read in the pixel one */
     .error {
         display: flex;
         flex-direction: column;
         gap: 4px;
-        font-family: "Segoe UI", system-ui, sans-serif;
         line-height: 1.35;
         text-align: center;
         overflow-wrap: anywhere;
@@ -260,6 +256,6 @@
     .retry {
         align-self: center;
         padding: 4px 28px;
-        font-size: 16px;
+        font-size: 14px;
     }
 </style>

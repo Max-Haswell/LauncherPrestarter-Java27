@@ -20,6 +20,8 @@ python3 publish-java.py --from-folder updates/jre-27.0.1.1-winX64 updates/java27
 
 После обновления Java запустите скрипт ещё раз. Старые архивы можно удалить вручную.
 
+**Важно:** нужна сборка Java с JavaFX (архив Liberica с `-full` в названии), без неё лаунчер не запускается.
+
 ## Где лежит Java у игрока
 
 Windows: `C:\Games\Haswell.Test\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Test` лаунчер использует для своих файлов. Java в `updates` престартер не удаляет, заменяет только папку той же версии.

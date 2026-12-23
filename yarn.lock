@@ -2,16 +2,6 @@
 # yarn lockfile v1
 
 
-"@fontsource/pixelify-sans@^5":
-  version "5.3.1"
-  resolved "https://registry.yarnpkg.com/@fontsource/pixelify-sans/-/pixelify-sans-5.3.1.tgz#5d8c81ddd854d41ccb6fadabc66aecbd92af5936"
-  integrity sha512-K0LXKpITSpGAGUhmIDyfyKG0ooPwqeunFn871emxD98YwWGIPWBMmfPwjObnbShxSQeq56BNvYP/ZGgUXPWtKA==
-
-"@fontsource/tiny5@^5":
-  version "5.3.2"
-  resolved "https://registry.yarnpkg.com/@fontsource/tiny5/-/tiny5-5.3.2.tgz#acd3d7076077dd7d7adb106b212963bee1c973dc"
-  integrity sha512-akrPmsSpBjetNu3RWP8px3c03xYgyHraJiDibDh72e/NCEATYOIhQNjUWPkISHUJcngRIgK/LwfZGqxersq1zw==
-
 "@jridgewell/gen-mapping@^0.3.5":
   version "0.3.13"
   resolved "https://registry.yarnpkg.com/@jridgewell/gen-mapping/-/gen-mapping-0.3.13.tgz"

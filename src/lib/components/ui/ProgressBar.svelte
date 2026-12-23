@@ -62,9 +62,12 @@
         z-index: 1;
         display: grid;
         place-items: center;
-        font-family: "Pixelify Sans", monospace;
-        font-size: 20px;
+        font-size: 17px;
         font-weight: 700;
-        text-shadow: 2px 2px 0 #000;
+        text-shadow:
+            1px 1px 0 #000,
+            -1px -1px 0 #000,
+            1px -1px 0 #000,
+            -1px 1px 0 #000;
     }
 </style>
