@@ -80,7 +80,8 @@ jobs:
         run: yarn install --frozen-lockfile
 
       - name: Check and test
-        if: matrix.name != 'windows-aarch64' && matrix.name != 'macos-x86_64'
+        # Tauri test binaries lack the Windows manifest, so tests run on Linux and Apple Silicon only.
+        if: matrix.os != 'windows-latest' && matrix.name != 'macos-x86_64'
         run: |
           yarn check:types
           yarn build
