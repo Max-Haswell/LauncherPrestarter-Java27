@@ -40,12 +40,6 @@ jobs:
           - name: windows-aarch64
             os: windows-latest
             target: aarch64-pc-windows-msvc
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
 
     runs-on: ${{ matrix.os }}
 
@@ -89,8 +83,8 @@ jobs:
         run: yarn install --frozen-lockfile
 
       - name: Check and test
-        # Tauri test binaries lack the Windows manifest, so tests run on Linux and Apple Silicon only.
-        if: matrix.os != 'windows-latest' && matrix.name != 'macos-x86_64'
+        # Tauri test binaries lack the Windows manifest, so tests run on Linux only.
+        if: matrix.os == 'ubuntu-latest'
         run: |
           yarn check:types
           yarn build
@@ -129,10 +123,9 @@ jobs:
           name: all-platforms-builds
           path: all-platforms-builds.zip
 
-  # macOS runners are not always available, so only Windows and Linux are required for a release.
   release:
     needs: build
-    if: ${{ !cancelled() && inputs.release_tag != '' }}
+    if: ${{ inputs.release_tag != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -158,10 +151,6 @@ jobs:
           cp all-builds/prestarter-windows-x86_64/Prestarter.exe release/Prestarter.exe
           cp all-builds/prestarter-windows-aarch64/Prestarter.exe release/Prestarter-arm64.exe
           cp all-builds/prestarter-linux-x86_64/Prestarter release/Prestarter-linux-x86_64
-          for arch in x86_64 aarch64; do
-            file="all-builds/prestarter-macos-$arch/Prestarter"
-            if [ -f "$file" ]; then cp "$file" "release/Prestarter-macos-$arch"; fi
-          done
           cp scripts/publish-java.py release/
           (cd release && sha256sum * > SHA256SUMS.txt)
           gh release create "$TAG" release/* --target "$(git rev-parse HEAD)" --title "Haswell.Test Prestarter $TAG" \

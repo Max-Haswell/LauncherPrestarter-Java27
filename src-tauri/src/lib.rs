@@ -18,6 +18,9 @@ use crate::{
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+/// The window stays at least this long so that the player can switch the language.
+const MIN_WINDOW_TIME: Duration = Duration::from_secs(3);
+
 #[tauri::command]
 fn start_download(app_handle: tauri::AppHandle) -> Result<(), String> {
     if BUSY.swap(true, Ordering::SeqCst) {
@@ -35,10 +38,13 @@ fn start_download(app_handle: tauri::AppHandle) -> Result<(), String> {
 }
 
 fn prepare_and_launch(app: &tauri::AppHandle) -> Result<()> {
+    let started = Instant::now();
     let store = store_dir()?;
     let current = install::installed(&store);
 
-    let update = fetch_manifest(JAVA_URL, &platform(), Duration::from_secs(20)).and_then(|manifest| {
+    // With Java already installed a slow server must not delay the start for long.
+    let timeout = Duration::from_secs(if current.is_some() { 5 } else { 20 });
+    let update = fetch_manifest(JAVA_URL, &platform(), timeout).and_then(|manifest| {
         match install::installed(&store) {
             Some(java) if java.manifest.sha256.eq_ignore_ascii_case(&manifest.sha256) => Ok(java),
             _ => install::install(
@@ -67,6 +73,7 @@ fn prepare_and_launch(app: &tauri::AppHandle) -> Result<()> {
 
     let _ = app.emit("running", ());
     check_launcher_attached()?;
+    std::thread::sleep(MIN_WINDOW_TIME.saturating_sub(started.elapsed()));
     let log = store.join(LOG_FILE);
     // Java that cannot even be started is downloaded again next time.
     spawn_launcher(&java.java_home, &log).inspect_err(|_| install::invalidate(&store))?;
@@ -120,32 +127,8 @@ struct ExtractEvent {
     total: u64,
 }
 
-/// Start the launcher without showing a window if Java is installed and up to date
-/// (or the server cannot be reached). On any problem the window is shown to explain it.
-#[cfg(not(dev))]
-fn launch_without_window() -> bool {
-    let Ok(store) = store_dir() else { return false };
-    let Some(java) = install::installed(&store) else { return false };
-
-    if let Ok(latest) = fetch_manifest(JAVA_URL, &platform(), Duration::from_secs(5)) {
-        if !latest.sha256.eq_ignore_ascii_case(&java.manifest.sha256) {
-            return false;
-        }
-    }
-    let log = store.join(LOG_FILE);
-    check_launcher_attached()
-        .and_then(|()| spawn_launcher(&java.java_home, &log))
-        .inspect_err(|e| eprintln!("{e:#}"))
-        .is_ok()
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(not(dev))]
-    if launch_without_window() {
-        return;
-    }
-
     #[cfg(target_family = "unix")]
     {
         std::env::set_var("__GL_THREADED_OPTIMIZATIONS", "0");

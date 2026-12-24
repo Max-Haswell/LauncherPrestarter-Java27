@@ -16,6 +16,8 @@ use zip::read::ZipArchive;
 
 const CURRENT_FILE: &str = "prestarter-java27.json";
 const TEMP_PREFIX: &str = "prestarter-tmp-";
+/// Kept between runs so that an interrupted download can be continued.
+const PARTIAL_PREFIX: &str = "prestarter-download-";
 
 pub type Progress<'a> = dyn FnMut(u64, u64) + 'a;
 
@@ -67,6 +69,7 @@ pub fn install(
     let result = install_from(store, &temp, base_url, manifest, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
     if result.is_ok() {
+        let _ = fs::remove_file(partial_file(store, manifest));
         cleanup(store);
     }
     result
@@ -80,7 +83,7 @@ fn install_from(
     on_download: &mut Progress,
     on_extract: &mut Progress,
 ) -> Result<Installed> {
-    let archive = temp.join(&manifest.filename);
+    let archive = partial_file(store, manifest);
     download_file(base_url, manifest, &archive, on_download)?;
 
     let unpacked = temp.join("unpacked");
@@ -117,6 +120,11 @@ fn install_from(
     installed(store).ok_or_else(|| anyhow!("Java installation failed"))
 }
 
+/// Named after the checksum: another Java build never continues this file.
+fn partial_file(store: &Path, manifest: &Manifest) -> PathBuf {
+    store.join(format!("{PARTIAL_PREFIX}{}.part", manifest.sha256.to_ascii_lowercase()))
+}
+
 fn remove_if_exists(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -138,6 +146,11 @@ fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
 fn cleanup(store: &Path) {
     let Ok(entries) = fs::read_dir(store) else { return };
     for entry in entries.flatten() {
+        // Unfinished downloads of builds that are no longer offered.
+        if entry.file_name().to_string_lossy().starts_with(PARTIAL_PREFIX) {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
         if !entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
             continue;
         }
@@ -275,6 +288,49 @@ mod tests {
         let folder = format!("updates/jre-27.0.1-{}", java_dir_suffix());
         assert!(store.join(folder).join("bin").is_dir());
         fs::remove_dir_all(store).unwrap();
+    }
+
+    /// Drop the connection in the middle of the file, then serve the requested rest.
+    fn serve_interrupted(body: Vec<u8>, ranges: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let half = body.len() / 2;
+            for first in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+                let resume = !first && ranges && request.contains(&format!("range: bytes={half}-"));
+                let head = if resume {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{}\r\nContent-Length: {}",
+                        body.len() - 1,
+                        body.len(),
+                        body.len() - half
+                    )
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len())
+                };
+                let _ = write!(stream, "{head}\r\nConnection: close\r\n\r\n");
+                let part = if first { &body[..half] } else if resume { &body[half..] } else { &body[..] };
+                let _ = stream.write_all(part);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn continues_an_interrupted_download() {
+        for (ranges, name) in [(true, "resume"), (false, "no-ranges")] {
+            let store = temp_store(name);
+            let body = tar_gz(java_path());
+            let manifest = manifest(&body);
+            let url = serve_interrupted(body, ranges);
+            install(&store, &url, &manifest, &mut |_, _| {}, &mut |_, _| {}).unwrap();
+            assert!(!partial_file(&store, &manifest).exists());
+            fs::remove_dir_all(store).unwrap();
+        }
     }
 
     #[test]
