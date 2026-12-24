@@ -41,12 +41,14 @@ fn start_download(app_handle: tauri::AppHandle, reinstall: bool) -> Result<(), S
                 Step::Running => app_handle.emit("running", ()),
             };
         };
-        let result = prepare_and_launch(reinstall, MIN_WINDOW_TIME, &report);
-        BUSY.store(false, Ordering::SeqCst);
-        let _ = match result {
-            Ok(()) => app_handle.emit("done", ()),
-            Err(e) => app_handle.emit("error", format!("{e:#}")),
-        };
+        match prepare_and_launch(reinstall, MIN_WINDOW_TIME, &report) {
+            // Exit at once: a launcher update cannot overwrite this file while it is running.
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                BUSY.store(false, Ordering::SeqCst);
+                let _ = app_handle.emit("error", format!("{e:#}"));
+            }
+        }
     });
     Ok(())
 }
@@ -75,6 +77,7 @@ fn update_and_spawn(
     report: &dyn Fn(Step),
 ) -> Result<()> {
     let started = Instant::now();
+    install::remove_temp_folders(store);
     let current = install::installed(store);
     let mut urls = java_urls();
 

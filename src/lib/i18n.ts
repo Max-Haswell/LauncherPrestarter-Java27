@@ -21,13 +21,20 @@ export function saveLanguage(language: Language) {
 }
 
 function errorKind(message: string) {
+    if (message.includes("Cannot replace the old Java")) return "busy";
     if (message.includes("disk space")) return "space";
     if (message.includes("signature")) return "untrusted";
     if (message.includes("No launcher inside")) return "empty";
-    if (message.includes("404")) return "missing";
-    if (message.includes("Checksum") || message.includes("incomplete")) return "damaged";
+    if (message.includes("404 Not Found")) return "missing";
+    if (message.includes("Checksum")) return "damaged";
+    if (message.includes("incomplete")) return "interrupted";
     if (message.includes("Request failed")) return "offline";
     return "other";
+}
+
+/** Downloading Java again can only help with problems of Java itself. */
+export function canReinstall(message: string) {
+    return ["damaged", "other"].includes(errorKind(message));
 }
 
 /** Plain explanations for the player; the technical text is shown below them. */
@@ -37,6 +44,8 @@ const errors = {
         damaged: "Java скачалась с ошибкой. Попробуйте ещё раз.",
         offline: "Не удалось связаться с сервером. Проверьте интернет.",
         empty: "Java установлена, но в этом файле нет лаунчера.",
+        busy: "Java занята. Закройте лаунчер и игру и повторите.",
+        interrupted: "Связь оборвалась. Проверьте интернет и повторите: загрузка продолжится.",
         space: "Не хватает места на диске. Освободите немного и повторите.",
         untrusted: "Файлы Java на сервере не прошли проверку. Сообщите администрации.",
         other: "Не удалось подготовить Java.",
@@ -46,6 +55,8 @@ const errors = {
         damaged: "Java was not downloaded correctly. Please try again.",
         offline: "Cannot reach the server. Check your internet connection.",
         empty: "Java is installed, but this file has no launcher inside.",
+        busy: "Java is in use. Close the launcher and the game, then retry.",
+        interrupted: "The connection was lost. Retry to continue the download.",
         space: "Not enough disk space. Free up some and try again.",
         untrusted: "The Java files on the server failed the check. Tell the administration.",
         other: "Could not prepare Java.",

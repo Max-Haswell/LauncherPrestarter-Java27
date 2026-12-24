@@ -10,7 +10,6 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
-    time::Duration,
 };
 use tar::Archive;
 use zip::read::ZipArchive;
@@ -146,25 +145,28 @@ fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(path.is_dir().then_some(path))
 }
 
-/// Best-effort removal of leftovers of interrupted installations.
-/// Java folders are never deleted: `updates` is shared with the launcher.
-fn cleanup(store: &Path) {
-    let Ok(entries) = fs::read_dir(store) else { return };
-    for entry in entries.flatten() {
-        // Unfinished downloads of builds that are no longer offered.
-        if entry.file_name().to_string_lossy().starts_with(PARTIAL_PREFIX) {
-            let _ = fs::remove_file(entry.path());
-            continue;
-        }
-        if !entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
-            continue;
-        }
-        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        // Recent folders may belong to another running prestarter.
-        if age.is_some_and(|age| age > Duration::from_secs(24 * 60 * 60)) {
-            let _ = fs::remove_dir_all(entry.path());
-        }
+/// Unpacking folders left by a closed or crashed prestarter. Only one prestarter
+/// runs at a time, so none of them is in use. Java folders are never touched.
+pub fn remove_temp_folders(store: &Path) {
+    for entry in entries_starting_with(store, TEMP_PREFIX) {
+        let _ = fs::remove_dir_all(entry);
     }
+}
+
+/// Best-effort removal of unfinished downloads of builds that are no longer offered.
+fn cleanup(store: &Path) {
+    for entry in entries_starting_with(store, PARTIAL_PREFIX) {
+        let _ = fs::remove_file(entry);
+    }
+}
+
+fn entries_starting_with<'a>(store: &Path, prefix: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    fs::read_dir(store)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(move |entry| entry.file_name().to_string_lossy().starts_with(prefix))
+        .map(|entry| entry.path())
 }
 
 fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<()> {
@@ -346,6 +348,17 @@ mod tests {
         let mirror = serve(body);
         install(&store, &["http://127.0.0.1:1", &mirror], &manifest, &mut |_, _| {}, &mut |_, _| {})
             .unwrap();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn removes_leftover_folders_only() {
+        let store = temp_store("leftovers");
+        fs::create_dir_all(store.join(format!("{TEMP_PREFIX}1/unpacked"))).unwrap();
+        fs::create_dir_all(store.join("updates")).unwrap();
+        remove_temp_folders(&store);
+        assert!(!store.join(format!("{TEMP_PREFIX}1")).exists());
+        assert!(store.join("updates").exists());
         fs::remove_dir_all(store).unwrap();
     }
 

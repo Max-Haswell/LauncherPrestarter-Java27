@@ -8,7 +8,7 @@
     import { version } from "../package.json";
     import logo from "$lib/assets/images/logo.png";
     import ProgressBar from "$lib/components/ui/ProgressBar.svelte";
-    import { fromSharedLanguage, initialLanguage, languages, saveLanguage, texts, type Language, type Stage } from "$lib/i18n";
+    import { canReinstall, fromSharedLanguage, initialLanguage, languages, saveLanguage, texts, type Language, type Stage } from "$lib/i18n";
 
     let language = $state<Language>(initialLanguage());
     const t = $derived(texts[language]);
@@ -25,6 +25,9 @@
         if (shared) {
             language = shared;
             saveLanguage(shared);
+        } else {
+            // The launcher must start in the same language as this window.
+            await invoke("set_language", { language }).catch(console.error);
         }
     }
 
@@ -98,7 +101,6 @@
             downloaded = null;
         });
         await listen<string>("error", ({ payload }) => (error = payload));
-        await listen("done", () => invoke("close_app"));
     }
 
     onMount(() => {
@@ -137,7 +139,9 @@
             </div>
             <div class="actions">
                 <button class="mc-button" onclick={() => startDownload()}>{t.retry}</button>
-                <button class="mc-button" onclick={() => startDownload(true)}>{t.reinstall}</button>
+                {#if canReinstall(error)}
+                    <button class="mc-button" onclick={() => startDownload(true)}>{t.reinstall}</button>
+                {/if}
                 <button class="mc-button" onclick={() => invoke("open_logs")}>{t.openLogs}</button>
                 <button class="mc-button" onclick={copyError}>{copied ? t.copied : t.copy}</button>
             </div>
