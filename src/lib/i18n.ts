@@ -21,6 +21,8 @@ export function saveLanguage(language: Language) {
 }
 
 function errorKind(message: string) {
+    if (message.includes("disk space")) return "space";
+    if (message.includes("signature")) return "untrusted";
     if (message.includes("No launcher inside")) return "empty";
     if (message.includes("404")) return "missing";
     if (message.includes("Checksum") || message.includes("incomplete")) return "damaged";
@@ -35,6 +37,8 @@ const errors = {
         damaged: "Java скачалась с ошибкой. Попробуйте ещё раз.",
         offline: "Не удалось связаться с сервером. Проверьте интернет.",
         empty: "Java установлена, но в этом файле нет лаунчера.",
+        space: "Не хватает места на диске. Освободите немного и повторите.",
+        untrusted: "Файлы Java на сервере не прошли проверку. Сообщите администрации.",
         other: "Не удалось подготовить Java.",
     },
     en: {
@@ -42,6 +46,8 @@ const errors = {
         damaged: "Java was not downloaded correctly. Please try again.",
         offline: "Cannot reach the server. Check your internet connection.",
         empty: "Java is installed, but this file has no launcher inside.",
+        space: "Not enough disk space. Free up some and try again.",
+        untrusted: "The Java files on the server failed the check. Tell the administration.",
         other: "Could not prepare Java.",
     },
 };
@@ -56,6 +62,12 @@ export const texts = {
         },
         explain: (message: string) => errors.ru[errorKind(message)],
         retry: "Повторить",
+        reinstall: "Переустановить Java",
+        openLogs: "Папка с логами",
+        copy: "Скопировать ошибку",
+        copied: "Скопировано",
+        seconds: "с",
+        minutes: "мин",
         language: "Язык",
         minimize: "Свернуть",
         close: "Закрыть",
@@ -71,6 +83,12 @@ export const texts = {
         },
         explain: (message: string) => errors.en[errorKind(message)],
         retry: "Retry",
+        reinstall: "Reinstall Java",
+        openLogs: "Log folder",
+        copy: "Copy error",
+        copied: "Copied",
+        seconds: "s",
+        minutes: "min",
         language: "Language",
         minimize: "Minimize",
         close: "Close",

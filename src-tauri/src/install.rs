@@ -2,6 +2,7 @@ use crate::{
     config::java_dir_suffix,
     download::{download_file, Manifest},
     runner::java_executable_file,
+    system::{check_free_space, free_space},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
@@ -56,17 +57,21 @@ pub fn invalidate(store: &Path) {
 /// Download, verify and unpack Java. The previous installation is only replaced on success.
 pub fn install(
     store: &Path,
-    base_url: &str,
+    base_urls: &[&str],
     manifest: &Manifest,
     on_download: &mut Progress,
     on_extract: &mut Progress,
 ) -> Result<Installed> {
     fs::create_dir_all(store)?;
+    // The archive and about three times as much for the unpacked files.
+    let downloaded = fs::metadata(partial_file(store, manifest)).map_or(0, |m| m.len());
+    let needed = manifest.size.saturating_mul(4).saturating_sub(downloaded);
+    check_free_space(free_space(store), needed)?;
     let temp = store.join(format!("{TEMP_PREFIX}{}", std::process::id()));
     remove_if_exists(&temp)?;
     fs::create_dir_all(&temp)?;
 
-    let result = install_from(store, &temp, base_url, manifest, on_download, on_extract);
+    let result = install_from(store, &temp, base_urls, manifest, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
     if result.is_ok() {
         let _ = fs::remove_file(partial_file(store, manifest));
@@ -78,13 +83,13 @@ pub fn install(
 fn install_from(
     store: &Path,
     temp: &Path,
-    base_url: &str,
+    base_urls: &[&str],
     manifest: &Manifest,
     on_download: &mut Progress,
     on_extract: &mut Progress,
 ) -> Result<Installed> {
     let archive = partial_file(store, manifest);
-    download_file(base_url, manifest, &archive, on_download)?;
+    download_file(base_urls, manifest, &archive, on_download)?;
 
     let unpacked = temp.join("unpacked");
     fs::create_dir(&unpacked)?;
@@ -270,7 +275,7 @@ mod tests {
     }
 
     fn run(store: &Path, body: Vec<u8>, manifest: &Manifest) -> Result<Installed> {
-        install(store, &serve(body), manifest, &mut |_, _| {}, &mut |_, _| {})
+        install(store, &[&serve(body)], manifest, &mut |_, _| {}, &mut |_, _| {})
     }
 
     #[test]
@@ -327,10 +332,21 @@ mod tests {
             let body = tar_gz(java_path());
             let manifest = manifest(&body);
             let url = serve_interrupted(body, ranges);
-            install(&store, &url, &manifest, &mut |_, _| {}, &mut |_, _| {}).unwrap();
+            install(&store, &[&url], &manifest, &mut |_, _| {}, &mut |_, _| {}).unwrap();
             assert!(!partial_file(&store, &manifest).exists());
             fs::remove_dir_all(store).unwrap();
         }
+    }
+
+    #[test]
+    fn uses_a_mirror_when_the_main_server_is_down() {
+        let store = temp_store("mirror");
+        let body = tar_gz(java_path());
+        let manifest = manifest(&body);
+        let mirror = serve(body);
+        install(&store, &["http://127.0.0.1:1", &mirror], &manifest, &mut |_, _| {}, &mut |_, _| {})
+            .unwrap();
+        fs::remove_dir_all(store).unwrap();
     }
 
     #[test]

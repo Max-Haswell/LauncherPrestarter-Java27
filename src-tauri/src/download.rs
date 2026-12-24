@@ -1,5 +1,6 @@
 use crate::config::JAVA_FEATURE_VERSION;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use reqwest::{
     blocking::{Client, Response},
     header::{CONTENT_RANGE, RANGE},
@@ -63,31 +64,77 @@ fn get(url: &str, timeout: Option<Duration>, offset: u64) -> Result<Response> {
         .with_context(|| format!("Request failed: {url}"))
 }
 
-pub fn fetch_manifest(base_url: &str, platform: &str, timeout: Duration) -> Result<Manifest> {
-    let url = format!("{base_url}/{platform}.json");
-    let manifest: Manifest = serde_json::from_reader(get(&url, Some(timeout), 0)?)
-        .with_context(|| format!("Invalid Java manifest: {url}"))?;
+/// The manifest from the first server that has a valid one, and the number of that server.
+/// An empty `public_key` means that signatures are not required.
+pub fn fetch_manifest(
+    base_urls: &[&str],
+    platform: &str,
+    timeout: Duration,
+    public_key: &str,
+) -> Result<(Manifest, usize)> {
+    let mut error = anyhow!("No server address");
+    for (index, base_url) in base_urls.iter().enumerate() {
+        match fetch_one(&format!("{base_url}/{platform}.json"), timeout, public_key) {
+            Ok(manifest) => return Ok((manifest, index)),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
+fn fetch_one(url: &str, timeout: Duration, public_key: &str) -> Result<Manifest> {
+    let body = get(url, Some(timeout), 0)?.bytes()?;
+    if !public_key.is_empty() {
+        let signature = get(&format!("{url}.sig"), Some(timeout), 0)
+            .and_then(|response| Ok(response.text()?))
+            .context("Cannot get the manifest signature")?;
+        verify_signature(public_key, &body, &signature)?;
+    }
+    let manifest: Manifest =
+        serde_json::from_slice(&body).with_context(|| format!("Invalid Java manifest: {url}"))?;
     manifest.validate()?;
     Ok(manifest)
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim().as_bytes();
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    text.chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
+}
+
+fn verify_signature(public_key: &str, message: &[u8], signature: &str) -> Result<()> {
+    let (Some(key), Some(signature)) = (from_hex(public_key), from_hex(signature)) else {
+        bail!("Wrong manifest signature format");
+    };
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(message, &signature)
+        .map_err(|_| anyhow!("Wrong manifest signature"))
 }
 
 const ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Download the archive and verify its size and checksum.
-/// An interrupted download is continued from the bytes already in `dest`.
+/// An interrupted download is continued from the bytes already in `dest`, also from a mirror.
+/// `base_urls` are tried in turn, starting with the first one.
 pub fn download_file(
-    base_url: &str,
+    base_urls: &[&str],
     manifest: &Manifest,
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
-    let url = format!("{base_url}/{}", manifest.filename);
+    let attempts = ATTEMPTS.max(2 * base_urls.len() as u32);
     let mut file = open_partial(dest)?;
     let mut attempt = 1;
     loop {
+        let base_url = base_urls[(attempt as usize - 1) % base_urls.len()];
+        let url = format!("{base_url}/{}", manifest.filename);
         match download_attempt(&url, manifest, &mut file, progress) {
-            Err(e) if attempt < ATTEMPTS => {
+            Err(e) if attempt < attempts => {
                 eprintln!("Download attempt {attempt} failed: {e:#}");
                 attempt += 1;
                 thread::sleep(RETRY_DELAY);
@@ -190,4 +237,21 @@ fn download_attempt(
     }
     progress(downloaded, manifest.size);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Made by scripts/sign-java.py
+    const KEY: &str = "1900c744534888d67f01302a3c5b22b9d5f090d2aeae26aa7883941799878fd9";
+    const SIGNATURE: &str = "1df4f3e804ce1fbb2983cad245d0299fc98dbda4fc8a471a140ee28badb8e3790751a9eca7d4fa867e287a0b329840ccc9fcd1e4c4d949a2947d9d9b08470004";
+
+    #[test]
+    fn checks_the_manifest_signature() {
+        assert!(verify_signature(KEY, br#"{"version":"27"}"#, SIGNATURE).is_ok());
+        assert!(verify_signature(KEY, br#"{"version":"28"}"#, SIGNATURE).is_err());
+        assert!(verify_signature(KEY, br#"{"version":"27"}"#, "00").is_err());
+        assert!(verify_signature(KEY, br#"{"version":"27"}"#, "zz").is_err());
+    }
 }

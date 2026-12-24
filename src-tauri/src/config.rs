@@ -6,8 +6,13 @@ use std::path::PathBuf;
 /// The only Java version this prestarter installs.
 pub const JAVA_FEATURE_VERSION: u32 = 27;
 
-/// Folder on our server with `<platform>.json` manifests and Java archives (set at build time).
-pub const JAVA_URL: &str = env!("PRESTARTER_JAVA_URL");
+/// Folders with `<platform>.json` manifests and Java archives, the main server first (set at build time).
+pub fn java_urls() -> Vec<&'static str> {
+    env!("PRESTARTER_JAVA_URL").split_whitespace().collect()
+}
+
+/// Ed25519 key of the manifest signatures. Empty: signatures are not required.
+pub const PUBLIC_KEY: &str = env!("PRESTARTER_PUBLIC_KEY");
 
 pub fn platform() -> String {
     let arch = match std::env::consts::ARCH {

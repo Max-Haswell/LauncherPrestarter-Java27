@@ -26,6 +26,26 @@ python3 publish-java.py --from-folder updates/jre-27.0.1.1-winX64 updates/java27
 
 Престартер и лаунчер могут использовать общий файл `C:\Games\Haswell.Test\language.txt` с кодом языка (`ru`, `en`, `uk`, `be`, `pl`). Окно престартера показывается при каждом запуске не меньше 3 секунд. Престартер читает файл при открытии окна и записывает при нажатии `RU / EN`. LauncherRuntime поддерживает этот файл начиная с v6.
 
+## Подпись файлов Java (по желанию)
+
+С ней престартер установит только ту Java, которую подписали вы, даже если сервер взломают.
+
+```bash
+pip install cryptography
+python sign-java.py keygen prestarter-signing.key      # один раз, выведет публичный ключ
+python sign-java.py sign prestarter-signing.key updates/java27
+```
+
+Соберите престартер с этим ключом: поле `public_key` при запуске сборки или переменная `PRESTARTER_PUBLIC_KEY`. Закрытый ключ не кладите в `updates` и никому не передавайте. Подписывайте заново после каждой смены Java (LaunchServer при `build` переписывает `windows-amd64.json`). Без подписи престартер с ключом новую Java не поставит.
+
+## Запасной сервер (по желанию)
+
+В `PRESTARTER_JAVA_URL` можно указать несколько адресов через пробел: следующий используется, если предыдущий недоступен. На нём должны лежать те же файлы.
+
+## Логи
+
+В `C:\Games\Haswell.Test`: `prestarter.log` (ошибки престартера), `prestarter-launcher.log` и `prestarter-launcher.previous.log` (вывод лаунчера в этом и прошлом запуске).
+
 ## Где лежит Java у игрока
 
 Windows: `C:\Games\Haswell.Test\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Test` лаунчер использует для своих файлов. Java в `updates` престартер не удаляет, заменяет только папку той же версии.

@@ -5,6 +5,7 @@
     import { onMount } from "svelte";
 
     import "$lib/assets/css/global.css";
+    import { version } from "../package.json";
     import logo from "$lib/assets/images/logo.png";
     import ProgressBar from "$lib/components/ui/ProgressBar.svelte";
     import { fromSharedLanguage, initialLanguage, languages, saveLanguage, texts, type Language, type Stage } from "$lib/i18n";
@@ -47,7 +48,21 @@
     const toPercent = (done: number, total: number) =>
         total > 0 ? Math.min(Math.floor((done / total) * 100), 100) : 0;
 
-    async function startDownload() {
+    let copied = $state(false);
+
+    /** Seconds until the download ends, as a short text. */
+    function timeLeft({ done, total, speed }: { done: number; total: number; speed: number }) {
+        const seconds = Math.ceil((total - done) / (speed * 1_000_000));
+        return seconds < 90 ? `${seconds} ${t.seconds}` : `${Math.ceil(seconds / 60)} ${t.minutes}`;
+    }
+
+    async function copyError() {
+        await navigator.clipboard.writeText(`Haswell.Test Prestarter ${version}\n${error}`);
+        copied = true;
+    }
+
+    async function startDownload(reinstall = false) {
+        copied = false;
         stage = "check";
         percent = null;
         downloaded = null;
@@ -55,7 +70,7 @@
         speed = 0;
         sample = { time: performance.now(), bytes: 0 };
         try {
-            await invoke("start_download");
+            await invoke("start_download", { reinstall });
         } catch (e) {
             error = String(e);
         }
@@ -88,7 +103,7 @@
 
     onMount(() => {
         loadLanguage();
-        setupListeners().then(startDownload);
+        setupListeners().then(() => startDownload());
     });
 </script>
 
@@ -120,20 +135,29 @@
                 <strong>{t.explain(error)}</strong>
                 <small>{shorten(error)}</small>
             </div>
-            <button class="mc-button retry" onclick={startDownload}>{t.retry}</button>
+            <div class="actions">
+                <button class="mc-button" onclick={() => startDownload()}>{t.retry}</button>
+                <button class="mc-button" onclick={() => startDownload(true)}>{t.reinstall}</button>
+                <button class="mc-button" onclick={() => invoke("open_logs")}>{t.openLogs}</button>
+                <button class="mc-button" onclick={copyError}>{copied ? t.copied : t.copy}</button>
+            </div>
         {:else}
             <div class="status">
                 <span>{t.stages[stage]}</span>
                 <small>
                     {#if downloaded}
                         {megabytes(downloaded.done)} / {megabytes(downloaded.total)} {t.mb}
-                        {#if downloaded.speed > 0}· {downloaded.speed.toFixed(1)} {t.mbps}{/if}
+                        {#if downloaded.speed > 0}
+                            · {downloaded.speed.toFixed(1)} {t.mbps} · ≈ {timeLeft(downloaded)}
+                        {/if}
                     {/if}
                 </small>
             </div>
             <ProgressBar {percent} />
         {/if}
     </section>
+
+    <span class="version">v{version.split(".")[0]}</span>
 </main>
 
 <style>
@@ -264,9 +288,22 @@
         font-size: 11px;
     }
 
-    .retry {
-        align-self: center;
-        padding: 4px 28px;
-        font-size: 14px;
+    .actions {
+        display: flex;
+        justify-content: center;
+        gap: 8px;
+    }
+
+    .actions button {
+        padding: 4px 8px;
+        font-size: 12px;
+    }
+
+    .version {
+        position: absolute;
+        right: 6px;
+        bottom: 1px;
+        font-size: 10px;
+        color: #9a9a9a;
     }
 </style>

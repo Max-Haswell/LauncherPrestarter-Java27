@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     path::{Path, PathBuf},
     process::{Child, Command},
 };
@@ -45,6 +45,10 @@ pub fn spawn_launcher(java_dir: &Path, log: &Path) -> Result<Child> {
         .arg("-jar")
         .arg(current_exe)
         .args(args);
+    // The log of the previous start may explain a crash: keep it.
+    if fs::metadata(log).is_ok_and(|m| m.len() > 0) {
+        let _ = fs::rename(log, log.with_extension("previous.log"));
+    }
     // A log that cannot be written must not stop the launch.
     if let Ok(output) = File::create(log) {
         if let Ok(errors) = output.try_clone() {

@@ -11,6 +11,10 @@ on:
         description: 'Адрес папки с Java 27 на нашем сервере (https://.../java27). Пусто = переменная PRESTARTER_JAVA_URL'
         required: false
         default: ''
+      public_key:
+        description: 'Публичный ключ подписи Java (scripts/sign-java.py). Пусто = переменная PRESTARTER_PUBLIC_KEY или без проверки'
+        required: false
+        default: ''
       allow_http:
         description: 'Разрешить адрес http:// (небезопасно)'
         type: boolean
@@ -23,6 +27,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   PRESTARTER_JAVA_URL: ${{ inputs.java_url || vars.PRESTARTER_JAVA_URL }}
+  PRESTARTER_PUBLIC_KEY: ${{ inputs.public_key || vars.PRESTARTER_PUBLIC_KEY }}
   PRESTARTER_ALLOW_HTTP: ${{ inputs.allow_http && '1' || '' }}
 
 jobs:
@@ -151,7 +156,7 @@ jobs:
           cp all-builds/prestarter-windows-x86_64/Prestarter.exe release/Prestarter.exe
           cp all-builds/prestarter-windows-aarch64/Prestarter.exe release/Prestarter-arm64.exe
           cp all-builds/prestarter-linux-x86_64/Prestarter release/Prestarter-linux-x86_64
-          cp scripts/publish-java.py release/
+          cp scripts/publish-java.py scripts/sign-java.py release/
           (cd release && sha256sum * > SHA256SUMS.txt)
           gh release create "$TAG" release/* --target "$(git rev-parse HEAD)" --title "Haswell.Test Prestarter $TAG" \
             --notes "Java 27. Сервер Java: $PRESTARTER_JAVA_URL"
