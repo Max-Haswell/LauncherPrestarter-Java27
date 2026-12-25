@@ -37,6 +37,15 @@ pub fn lock_instance(store: &Path) -> Option<Option<File>> {
 #[cfg(test)]
 pub static PRETEND_NO_FREE_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+static PRETEND_NO_FREE_SPACE_OF: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+
+/// The checks say that the free space cannot be told: `thread` is the scene of the test.
+#[cfg(test)]
+pub fn pretend_no_free_space(thread: std::thread::ThreadId) {
+    *PRETEND_NO_FREE_SPACE_OF.lock().unwrap() = Some(thread);
+}
+
 /// Set by the checks: the texts a message box was asked to show.
 #[cfg(test)]
 pub static BOXES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -57,7 +66,9 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     }
 
     #[cfg(test)]
-    if PRETEND_NO_FREE_SPACE.load(std::sync::atomic::Ordering::SeqCst) {
+    if PRETEND_NO_FREE_SPACE.load(std::sync::atomic::Ordering::SeqCst)
+        && *PRETEND_NO_FREE_SPACE_OF.lock().unwrap() == Some(std::thread::current().id())
+    {
         return None;
     }
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -115,9 +126,73 @@ fn java27_in(names: &[OsString]) -> Option<OsString> {
 /// A player who starts the launcher of `C:\Games\Haswell.Test` must not get a second Java:
 /// the one next to it is used instead.
 pub fn find_launcher_java(ours: &Path) -> Option<crate::runner::LauncherJava> {
-    let launcher_dir = system_dir()?;
+    let (java_bin, launcher_dir) = folders_of_the_running_java(&running_javaw()?)?;
+    find_java_beside(java_bin, launcher_dir, ours)
+}
+
+/// The `bin` folder of the `javaw.exe` that runs this prestarter.
+#[cfg(windows)]
+fn running_javaw() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if crate::config::in_pretend() {
+        return crate::config::system_dir_of_the_launcher().map(|bin| bin.join("javaw.exe"));
+    }
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleFileNameW(module: *mut std::ffi::c_void, file: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: the buffer is valid for its whole length; the result never exceeds it.
+    let length = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    Some(std::ffi::OsString::from_wide(&buffer[..length]).into())
+}
+
+#[cfg(not(windows))]
+fn running_javaw() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// `…\updates\jre-27…\bin\javaw.exe` → its `bin` folder and the folder of the launcher.
+fn folders_of_the_running_java(javaw: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let java_bin = javaw.parent()?;
+    let launcher_dir = java_bin.parent()?.parent()?.parent()?;
+    Some((java_bin.to_path_buf(), launcher_dir.to_path_buf()))
+}
+
+/// Folder of the launcher whose `javaw.exe` is running this prestarter: Java is in its `updates`.
+#[cfg(windows)]
+fn running_java_home() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if crate::config::in_pretend() {
+        return crate::config::system_dir_of_the_launcher();
+    }
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleFileNameW(module: *mut std::ffi::c_void, file: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: the buffer is valid for its whole length; the result never exceeds it.
+    let length = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    Some(std::ffi::OsString::from_wide(&buffer[..length]).into()).and_then(|java: std::path::PathBuf| java.parent().map(Path::to_path_buf))
+}
+
+#[cfg(not(windows))]
+fn running_java_home() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Java 27 in `updates` next to `launcher_dir`, if it is not the Java in `ours` itself.
+fn find_java_beside(java_bin: std::path::PathBuf, launcher_dir: std::path::PathBuf, ours: &Path) -> Option<crate::runner::LauncherJava> {
     let launcher_dir = launcher_dir.canonicalize().unwrap_or(launcher_dir);
-    let java_home = find_java_in(&launcher_dir)?;
+    let java_home = java_bin.parent().map(Path::to_path_buf)?;
     let ours = ours.canonicalize().unwrap_or(ours.to_path_buf());
     (!java_home.starts_with(&ours)).then_some(crate::runner::LauncherJava { java_home, launcher_dir })
 }
@@ -137,14 +212,6 @@ pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool 
     };
     let lines: Vec<String> = BufReader::new(file).lines().map_while(|line| line.ok()).collect();
     java_release_version(&lines.join("\n")).is_some_and(|version| version == offered.version)
-}
-
-/// Folder of the running `javaw.exe`: an installed launcher keeps its `updates` there.
-fn system_dir() -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    return Some(crate::config::system_dir());
-    #[cfg(not(windows))]
-    return None;
 }
 
 /// Append a line with the time and version to `prestarter.log`.
@@ -196,7 +263,7 @@ fn format_utc(seconds: u64) -> String {
 #[cfg(windows)]
 pub fn message_box(text: &str) {
     #[cfg(test)]
-    {
+    if crate::config::in_pretend() {
         BOXES.lock().unwrap().push(text.to_string());
         return;
     }
@@ -215,10 +282,11 @@ pub fn message_box(text: &str) {
 #[cfg(not(windows))]
 pub fn message_box(text: &str) {
     #[cfg(test)]
-    {
+    if crate::config::in_pretend() {
         BOXES.lock().unwrap().push(text.to_string());
         return;
     }
+    #[allow(unreachable_code)]
     eprintln!("{text}");
 }
 
@@ -269,18 +337,32 @@ mod tests {
     }
 
     /// The Windows system folder stands in for `C:\Games\Haswell.Test`.
+    /// `C:\Games\Haswell.Test\updates\jre-27.0.1.1-winX64\bin\javaw.exe` → the Java folder and the launcher folder.
     #[cfg(windows)]
     #[test]
-    fn finds_java_next_to_the_system_javaw() {
-        let system = system_dir().unwrap();
+    fn takes_the_folders_of_a_running_javaw() {
+        assert_eq!(
+            folders_of_the_running_java(Path::new(r"C:\Games\Haswell.Test\updates\jre-27.0.1.1-winX64\bin\javaw.exe")),
+            Some((
+                PathBuf::from(r"C:\Games\Haswell.Test\updates\jre-27.0.1.1-winX64\bin"),
+                PathBuf::from(r"C:\Games\Haswell.Test")
+            ))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_java_next_to_the_running_javaw() {
+        let system = std::env::temp_dir().join(format!("prestarter-test-system-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&system);
         let bin = system.join("updates").join("jre-27.0.1.1-winX64").join("bin");
-        let created = fs::create_dir_all(&bin).is_ok();
-        assert!(created, "cannot create {}", bin.display());
+        fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("java.exe"), b"").unwrap();
         assert!(find_java_in(&system).is_some_and(|home| home.ends_with("jre-27.0.1.1-winX64")));
         // Java installed by this prestarter is not the Java of the launcher.
-        assert!(find_launcher_java(&system).is_none());
-        assert!(find_launcher_java(&std::env::temp_dir()).is_some());
-        fs::remove_dir_all(system.join("updates")).unwrap();
+        let running = folders_of_the_running_java(&bin.join("javaw.exe")).unwrap();
+        assert!(find_java_beside(running.0.clone(), running.1.clone(), &system).is_none());
+        assert!(find_java_beside(running.0, running.1, &std::env::temp_dir()).is_some());
+        let _ = fs::remove_dir_all(&system);
     }
 }

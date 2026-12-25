@@ -423,6 +423,63 @@ mod tests {
         fs::remove_dir_all(store).unwrap();
     }
 
+    /// Java of a launcher on this computer: `updates/jre-27.0.0.1-winX64`, without our manifest.
+    #[cfg(windows)]
+    fn launcher_java(store: &Path, version: &str) -> PathBuf {
+        let home = store.join("updates").join(format!("jre-{version}-winX64"));
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::write(home.join("bin").join("java.exe"), b"java").unwrap();
+        home
+    }
+
+    #[cfg(windows)]
+    fn manifest_of(version: &str, body: &[u8]) -> Manifest {
+        let mut manifest = manifest(body);
+        manifest.version = version.into();
+        manifest
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installs_beside_a_java_in_use_and_asks_nobody_to_delete_anything() {
+        let store = temp_store("in-use");
+        let old = launcher_java(&store, "27.0.0.1");
+        let body = tar_gz(java_path());
+        let new = manifest_of("27.0.1.1", &body);
+        run(&store, body.clone(), &new).unwrap();
+        assert!(old.join("bin").join("java.exe").is_file(), "the Java in use stays where it is");
+        assert!(store.join("updates").join("jre-27.0.1.1-winX64").join("bin").join("javaw.exe").is_file());
+
+        // The same version again: the old one is replaced, there is nothing else to run from.
+        let same = manifest_of("27.0.1.1+2", &body);
+        run(&store, body.clone(), &same).unwrap();
+        assert!(!store.join("updates").join("jre-27.0.1.1-winX64").exists());
+        assert!(store.join("updates").join("jre-27.0.1.1+2-winX64").join("bin").join("javaw.exe").is_file());
+        let leftovers: Vec<_> = fs::read_dir(&store)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(TEMP_PREFIX) || name.starts_with(REPLACED_PREFIX) || name.starts_with(PARTIAL_PREFIX))
+            .collect();
+        assert!(leftovers.is_empty(), "no leftovers: {leftovers:?}");
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decides_which_java_in_use_may_stay() {
+        let store = temp_store("may-stay");
+        let new = store.join("updates").join("jre-27.0.1.1-winX64");
+        fs::create_dir_all(&new).unwrap();
+        // No Java of ours installed: whatever is there is the Java of the launcher.
+        assert!(!may_stay_in_use(&store, &new));
+        let body = tar_gz(java_path());
+        run(&store, body.clone(), &manifest_of("27.0.0.1", &body)).unwrap();
+        assert!(may_stay_in_use(&store, &new), "our Java of another version is there");
+        assert!(!may_stay_in_use(&store, &store.join("updates").join("jre-27.0.0.1-winX64")), "not for our own Java");
+        fs::remove_dir_all(store).unwrap();
+    }
+
     #[test]
     fn rejects_other_java_versions_and_paths() {
         let mut m = manifest(b"x");

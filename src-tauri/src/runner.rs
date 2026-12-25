@@ -46,6 +46,23 @@ pub fn check_launcher_attached() -> Result<()> {
 /// The launcher keeps running the Java it was started with, so on Windows that Java gets a copy
 /// of its `bin` folder: otherwise the Java here could never be replaced.
 pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Child> {
+    // In the checks the Java is only a folder name: nothing is started with it.
+    #[cfg(test)]
+    {
+        let current_exe = env::current_exe()?;
+        let args: Vec<_> = env::args_os().skip(1).collect();
+        let copy = system.and_then(|system| copy_of_this_file(&system.launcher_dir));
+        // The command names the Java of the launcher, if it is the one.
+        let (java_exe, _) = launcher_java(java_dir, system.filter(|_| copy.is_none()))?;
+        let launcher_file = copy.clone().unwrap_or(current_exe);
+        let started = start_launcher(&java_exe, &launcher_file, &args, log);
+        return started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display()))).inspect_err(|_| {
+            if let Some(copy) = &copy {
+                let _ = fs::remove_file(copy);
+            }
+        });
+    }
+    #[allow(unreachable_code)]
     let (java_exe, folder) = launcher_java(java_dir, system)?;
     let current_exe = env::current_exe()?;
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -116,8 +133,13 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
 
 /// The checks do not start a launcher: the command it would be started with is the log.
 #[cfg(test)]
-fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path) -> Result<Child> {
-    if env::var_os("PRETEND_SPAWN_FAILS").is_some() {
+fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path) -> Result<()> {
+    let refused = match env::var("PRETEND_SPAWN_FAILS").as_deref() {
+        Ok("1") => true,
+        Ok("launcher") => crate::config::in_pretend() && launcher_file.file_name().is_some_and(|name| name == "HaswellTest.exe"),
+        _ => false,
+    };
+    if refused {
         return Err(anyhow::anyhow!("Access is denied. (os error 5)"));
     }
     let line = format!(
@@ -127,7 +149,7 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
         args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     );
     let _ = fs::write(log, line);
-    Ok(Command::new(java_exe).spawn()?)
+    Ok(())
 }
 
 /// Copies the `bin` folder of Java, which is all the launcher runs from.

@@ -76,7 +76,7 @@
         copied = true;
     }
 
-    async function startDownload(reinstall = false, fresh = false, useSystem = true) {
+    async function startDownload(reinstall = false, fresh = false) {
         copied = false;
         stage = "check";
         percent = null;
@@ -85,7 +85,7 @@
         speed = 0;
         sample = { time: performance.now(), bytes: 0 };
         try {
-            await invoke("start_download", { reinstall, fresh, useSystem });
+            await invoke("start_download", { reinstall, fresh, useSystem: true });
         } catch (e) {
             error = String(e);
         }
@@ -150,12 +150,12 @@
                 <small>{localize(shorten(error), language)}</small>
             </div>
             <div class="actions">
-                <button class="mc-button" onclick={() => startDownload(false, false, false)}>{t.retry}</button>
+                <button class="mc-button" onclick={() => startDownload()}>{t.retry}</button>
                 {#if canReinstall(error)}
-                    <button class="mc-button" onclick={() => startDownload(true, canStartOver(error), false)}>{t.reinstall}</button>
+                    <button class="mc-button" onclick={() => startDownload(true, canStartOver(error))}>{t.reinstall}</button>
                 {/if}
                 {#if canUseInstalled(error)}
-                    <button class="mc-button" onclick={() => startDownload(false, false, true)}>{t.installedJava}</button>
+                    <button class="mc-button" onclick={() => startDownload()}>{t.installedJava}</button>
                 {/if}
                 <button class="mc-button" onclick={() => invoke("open_logs")}>{t.openLogs}</button>
                 <button class="mc-button" onclick={copyError}>{copied ? t.copied : t.copy}</button>

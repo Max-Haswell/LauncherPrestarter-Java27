@@ -67,11 +67,13 @@ fn get(url: &str, timeout: Option<Duration>, offset: u64) -> Result<Response> {
 /// The manifest from the first server that has a valid one, and the number of that server.
 /// An empty `public_key` means that signatures are not required.
 #[cfg(test)]
-mod pretend {
+pub mod pretend {
     use super::Manifest;
     /// The answer of a pretend server: `None` means it is not reachable.
     pub static OFFER: std::sync::Mutex<Option<(Manifest, Vec<u8>)>> = std::sync::Mutex::new(None);
     pub static REQUESTS: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+    /// What `download_file` pretended to be interrupted with, if anything.
+    pub static INTERRUPTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 }
 
 pub fn fetch_manifest(

@@ -11,19 +11,50 @@ mod tested {
     pub static STORE: Mutex<Option<PathBuf>> = Mutex::new(None);
     pub static SYSTEM: Mutex<Option<PathBuf>> = Mutex::new(None);
     pub static URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// The thread that plays a scene: only it sees the pretend folders.
+    pub static THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+}
+
+#[cfg(test)]
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub fn in_pretend() -> bool {
+    *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
 }
 
 /// Folders and addresses of a test scene instead of the real ones.
 #[cfg(test)]
-pub fn pretend(store: &Path, system: &Path) {
+pub fn pretend<'a>(store: &Path, system: &Path, guard: &mut Option<std::sync::MutexGuard<'a, ()>>) {
+    *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
     *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
     *tested::SYSTEM.lock().unwrap() = Some(system.to_path_buf());
+    // The other tests must not see this scene: they wait here.
+    *guard = Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+#[cfg(test)]
+pub fn pretend_urls(urls: &[&str]) {
+    *tested::URLS.lock().unwrap() = urls.iter().map(|url| url.to_string()).collect();
 }
 
 #[cfg(test)]
 pub fn pretend_end() {
-    *tested::STORE.lock().unwrap() = None;
-    *tested::SYSTEM.lock().unwrap() = None;
+    let this = Some(std::thread::current().id());
+    let mut thread = tested::THREAD.lock().unwrap();
+    if *thread == this {
+        *thread = None;
+        *tested::STORE.lock().unwrap() = None;
+        *tested::SYSTEM.lock().unwrap() = None;
+        *tested::URLS.lock().unwrap() = Vec::new();
+    }
+    *tested::REFUSE.lock().unwrap() = false;
+}
+
+/// The launcher could not be started, either with any Java or only with the Java of the launcher.
+#[cfg(test)]
+pub fn refuse_starting(java_of_the_launcher: Option<&Path>) {
+    std::env::set_var("PRETEND_SPAWN_FAILS", java_of_the_launcher.map(|_| "launcher").unwrap_or("1"));
 }
 
 /// The only Java version this prestarter installs.
@@ -61,27 +92,24 @@ pub fn java_dir_suffix() -> String {
 #[cfg(windows)]
 pub fn store_dir() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(store) = tested::STORE.lock().unwrap().clone() {
+    if let Some(store) = tested::STORE.lock().unwrap().clone().filter(|_| in_pretend()) {
         return Ok(store);
     }
     Ok(PathBuf::from(r"C:\Games\Haswell.Test"))
 }
 
-/// Windows system folder, where the `javaw.exe` of an installed launcher normally is.
-#[cfg(windows)]
-pub fn system_dir() -> PathBuf {
-    #[cfg(test)]
-    if let Some(system) = tested::SYSTEM.lock().unwrap().clone() {
-        return system;
-    }
-    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(system).join("System32")
+/// In the checks: the `bin` folder of the `javaw.exe` that runs the prestarter, and the folder of its Java.
+#[cfg(all(test, windows))]
+pub fn system_dir_of_the_launcher() -> Option<PathBuf> {
+    let launcher = tested::SYSTEM.lock().unwrap().clone()?;
+    let java = crate::system::find_java_in(&launcher)?;
+    Some(java.join("bin"))
 }
 
 #[cfg(not(windows))]
 pub fn store_dir() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(store) = tested::STORE.lock().unwrap().clone() {
+    if let Some(store) = tested::STORE.lock().unwrap().clone().filter(|_| in_pretend()) {
         return Ok(store);
     }
     let data = dirs_next::data_dir().ok_or_else(|| anyhow!("Cannot find AppData directory"))?;
