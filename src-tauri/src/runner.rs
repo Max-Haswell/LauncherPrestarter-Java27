@@ -70,7 +70,7 @@ fn custom_dir_argument(store: &Path) -> Option<OsString> {
 /// The caller must exit right away: a launcher update overwrites this file,
 /// which Windows forbids while the prestarter is running.
 /// The launcher keeps running the Java it was started with, so on Windows that Java gets a copy
-/// of its `bin` folder: otherwise the Java here could never be replaced.
+/// of its runtime: otherwise the Java here could never be replaced.
 /// `ours_failed` is true when the Java of this prestarter could not be used; the launcher is
 /// then started with Java of the installed launcher, if there is one, and told so.
 pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path, ours_failed: bool) -> Result<Started> {
@@ -292,8 +292,8 @@ pub fn our_java_folders(store: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Remove Java of this prestarter that is in use, or could not be used: its `bin` folder first,
-/// which is all a launcher runs from, then the rest. What is still locked goes the next time.
+/// Remove Java of this prestarter that is in use, or could not be used: its files first,
+/// then the rest. What is still locked goes the next time.
 /// Only Java with our own manifest is ever removed: the Java of an installed launcher stays.
 pub fn remove_java_in_use(store: &Path, java_home: &Path) {
     #[cfg(test)]
@@ -372,15 +372,35 @@ fn launcher_beside_store(store: &Path) -> Option<(String, Option<PathBuf>)> {
     Some((launcher, Some(java_home)))
 }
 
-/// Copies the `bin` folder of Java, which is all the launcher runs from.
+/// Copies a complete Java runtime. A copied `javaw.exe` resolves its home from its own
+/// location, so copying only `bin` leaves it without `lib/jvm.cfg` and the JVM libraries.
 fn copy_java(java_dir: &Path, copy: &Path) -> Result<()> {
-    let bin = copy.join("bin");
-    fs::create_dir_all(&bin).with_context(|| format!("Cannot create {}", bin.display()))?;
-    let files = fs::read_dir(java_dir.join("bin"))
-        .with_context(|| format!("Cannot read the bin folder of {}", java_dir.display()))?;
-    for entry in files.flatten() {
-        // A file that cannot be copied shows up when the launcher is started with it.
-        let _ = fs::copy(entry.path(), bin.join(entry.file_name()));
+    if !java_executable_file(java_dir).is_file() || !java_dir.join("lib/jvm.cfg").is_file() {
+        bail!("Cannot copy an incomplete Java runtime from {}", java_dir.display());
+    }
+    if copy.exists() {
+        fs::remove_dir_all(copy).with_context(|| format!("Cannot remove the old copy {}", copy.display()))?;
+    }
+    copy_java_tree(java_dir, copy)
+}
+
+fn copy_java_tree(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)
+        .with_context(|| format!("Cannot create {}", destination.display()))?;
+    let entries = fs::read_dir(source)
+        .with_context(|| format!("Cannot read the folder of {}", source.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_java_tree(&from, &to)?;
+        } else {
+            // Do not launch a partial runtime: a failed copy makes the caller fall back to
+            // the original Java instead of starting an executable without its libraries.
+            fs::copy(&from, &to)
+                .with_context(|| format!("Cannot copy {} to {}", from.display(), to.display()))?;
+        }
     }
     Ok(())
 }
@@ -500,6 +520,29 @@ mod tests {
         expected.push("parent");
         assert_eq!(custom_dir_argument(&store), Some(expected));
         assert_eq!(custom_dir_argument(Path::new("Haswell.Test")), None);
+    }
+
+    #[test]
+    fn copies_a_complete_java_runtime() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-copy-java-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let java = root.join("jre-27.0.1.1-winX64");
+        let copy = root.join("jre-own-1234");
+        let executable = java_executable_file(&java);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        fs::create_dir_all(java.join("lib/server")).unwrap();
+        fs::write(java.join("lib/jvm.cfg"), b"-server").unwrap();
+        fs::write(java.join("lib/server/libjvm.dll"), b"jvm").unwrap();
+        fs::create_dir_all(java.join("conf")).unwrap();
+        fs::write(java.join("conf/logging.properties"), b"logging").unwrap();
+
+        copy_java(&java, &copy).unwrap();
+        assert_eq!(fs::read(java_executable_file(&copy)).unwrap(), b"java");
+        assert_eq!(fs::read(copy.join("lib/jvm.cfg")).unwrap(), b"-server");
+        assert_eq!(fs::read(copy.join("lib/server/libjvm.dll")).unwrap(), b"jvm");
+        assert_eq!(fs::read(copy.join("conf/logging.properties")).unwrap(), b"logging");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
