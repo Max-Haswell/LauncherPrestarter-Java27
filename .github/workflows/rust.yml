@@ -160,8 +160,15 @@ jobs:
           yarn build
           cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --test-threads=1
 
+      - name: Set up Java for the Windows runtime test
+        if: matrix.os == 'windows-latest' && matrix.target == 'x86_64-pc-windows-msvc'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Check and test (Windows)
-        # The Windows runner also exercises the real copied-process cleanup regression.
+        # The Windows runner also exercises the real copied-JVM cleanup regression.
         if: matrix.os == 'windows-latest' && matrix.target == 'x86_64-pc-windows-msvc'
         env:
           PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27

@@ -668,6 +668,9 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    use std::time::{Duration, Instant};
+
+    #[cfg(windows)]
     struct RunningChild(std::process::Child);
 
     #[cfg(windows)]
@@ -754,35 +757,49 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_cleanup_preserves_a_running_copied_executable() {
-        let root = std::env::temp_dir().join(format!("prestarter-test-windows-copy-{}", std::process::id()));
+    fn windows_cleanup_preserves_a_running_java_copy() {
+        let Some(java_home) = std::env::var_os("JAVA_HOME")
+            .map(PathBuf::from)
+            .filter(|home| {
+                home.join("bin/java.exe").is_file()
+                    && home.join("bin/javaw.exe").is_file()
+                    && home.join("lib/jvm.cfg").is_file()
+            })
+        else {
+            eprintln!("JAVA_HOME with a complete JDK is required for the Windows Java lifecycle test");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("prestarter-test-windows-java-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let source = root.join("updates/jre-27.0.1.1-winX64");
         let active = own_java_copy_folder(&root, 10);
         let stale = own_java_copy_folder(&root, 11);
-        let executable = java_executable_file(&source);
-        fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        fs::create_dir_all(source.join("lib")).unwrap();
-        fs::write(source.join("lib/jvm.cfg"), b"-server").unwrap();
-        let command_shell = std::env::var_os("ComSpec")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32\\cmd.exe"));
-        fs::copy(command_shell, &executable).unwrap();
-        copy_java(&source, &active).unwrap();
-        copy_java(&source, &stale).unwrap();
+        copy_java(&java_home, &active).unwrap();
+        fs::create_dir_all(stale.join("bin")).unwrap();
+        let source = root.join("CopyTest.java");
+        fs::write(
+            &source,
+            "public class CopyTest { public static void main(String[] args) throws Exception { Thread.sleep(60000L); } }",
+        )
+        .unwrap();
 
-        // cmd.exe is copied under the name javaw.exe. This gives the Windows process API a real
-        // executable whose image path is inside the temporary runtime, without needing a JDK in
-        // the test runner. The command keeps it alive until the test has checked cleanup.
-        let child = Command::new(java_executable_file(&active))
-            .args(["/c", "ping -n 60 127.0.0.1 >nul"])
+        // Source-file mode needs no separate compiler step: this is a real JVM running from the
+        // copied runtime, and its image path is the path cleanup must protect.
+        let child = Command::new(active.join("bin/java.exe"))
+            .arg(&source)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let mut child = RunningChild(child);
-        assert!(windows_java_copy_in_use(&active), "the copied executable was not found");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !windows_java_copy_in_use(&active) {
+            assert!(Instant::now() < deadline, "the copied JVM was not found");
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!("the copied JVM exited before cleanup: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         remove_java_copies_in(&root, windows_java_copy_in_use);
         assert!(active.join("bin").is_dir(), "cleanup removed a live runtime");
         assert!(!stale.exists(), "cleanup kept an unused runtime");
