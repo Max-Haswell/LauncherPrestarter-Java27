@@ -50,10 +50,6 @@ pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()
 pub fn same_thread() -> bool {
     *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
 }
-#[cfg(test)]
-pub fn same_thread() -> bool {
-    *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
-}
 
 /// Another launcher installed on this computer, in the same scene.
 #[cfg(test)]
