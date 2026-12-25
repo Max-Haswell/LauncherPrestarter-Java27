@@ -18,6 +18,10 @@ const MAX_LOG_SIZE: u64 = 100_000;
 /// `None` if another prestarter is already working. The returned file keeps the lock.
 /// A lock that cannot be created does not stop the launch.
 pub fn lock_instance(store: &Path) -> Option<Option<File>> {
+    #[cfg(test)]
+    if !crate::config.in_pretend_or_alone() || !crate::config::may_touch(store) {
+        return Some(None);
+    }
     let _ = fs::create_dir_all(store);
     let file = OpenOptions::new()
         .write(true)
@@ -53,6 +57,11 @@ pub static BOXES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new
 /// Free bytes available on the disk of an existing folder, if the system can tell.
 #[cfg(windows)]
 pub fn free_space(dir: &Path) -> Option<u64> {
+    // A test of a scene pretends that this cannot be told.
+    #[cfg(test)]
+    if crate::config::in_pretend() && !std::env::var_os("PRETEND_REAL_FREE_SPACE").is_some_and(|value| value == "1") {
+        return None;
+    }
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -73,9 +82,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     }
     // The real answer would depend on this computer: only the tests of the disk itself need it.
     #[cfg(test)]
-    if crate::config::in_pretend_or_alone() && std::env::var_os("PRETEND_REAL_FREE_SPACE").is_none()
-        && std::env::var_os("PRETEND_REAL_FREE_SPACE_BESIDE_SCENE").is_none()
-    {
+    if !crate::config::in_pretend() && std::env::var_os("PRETEND_REAL_FREE_SPACE_BESIDE_SCENE").is_none() {
         return None;
     }
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -110,7 +117,8 @@ pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
         names.push(entry.ok()?.file_name());
     }
     let home = dir.join("updates").join(java27_in(&names)?);
-    let executable = home.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
+    // The launcher is started with `javaw.exe` on Windows: a Java without it cannot be used.
+    let executable = home.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" });
     executable.is_file().then_some(home)
 }
 
@@ -129,12 +137,34 @@ fn java27_in(names: &[OsString]) -> Option<OsString> {
         .cloned()
 }
 
-/// The installed launcher of this computer: its `javaw.exe` is running this prestarter.
-/// A player who starts the launcher of `C:\Games\Haswell.Test` must not get a second Java:
+/// The installed launcher of this computer: its `javaw.exe` is running this prestarter, or it lies
+/// in the same folder as the game, e.g. `C:\Games\Haswell.Test` for `C:\Games\Haswell.Test-Prestarter.exe`.
+/// A player who has the launcher of this game must not get a second Java:
 /// the one next to it is used instead.
 pub fn find_launcher_java(ours: &Path) -> Option<crate::runner::LauncherJava> {
-    let (java_bin, launcher_dir) = folders_of_the_running_java(&running_javaw()?)?;
+    #[cfg(test)]
+    if !crate::config::in_pretend() || !crate::config::may_touch(ours) {
+        return None;
+    }
+    let (java_bin, launcher_dir) = folders_of_the_running_java(&running_javaw()?)
+        .or_else(|| launcher_beside_store(ours))?;
     find_java_beside(java_bin, launcher_dir, ours)
+}
+
+/// The launcher installed in the folder of the game: `Haswell.Test.exe` or `Launcher.exe`
+/// next to the folder `Haswell.Test`, which holds `ours`, with Java 27 in `updates`.
+fn launcher_beside_store(ours: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let launcher_dir = ours.parent()?;
+    let wanted = ["Haswell.Test.exe", "Launcher.exe"];
+    let has_launcher = fs::read_dir(launcher_dir).ok()?.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        wanted.iter().any(|wanted| wanted.to_ascii_lowercase() == name) && entry.path().is_file()
+    });
+    if !has_launcher {
+        return None;
+    }
+    let home = find_java_in(launcher_dir)?;
+    Some((home.join("bin"), launcher_dir.to_path_buf()))
 }
 
 /// The `bin` folder of the `javaw.exe` that runs this prestarter.
@@ -223,8 +253,26 @@ pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool 
 
 /// Append a line with the time and version to `prestarter.log`.
 pub fn log(store: &Path, message: &str) {
-    let path = store.join(PRESTARTER_LOG);
-    let too_big = fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_SIZE);
+    #[cfg(test)]
+    if !crate::config.may_touch(store) {
+        return;
+    }
+    let too_big = fs::metadata(store.join(PRESTARTER_LOG)).is_ok_and(|m| m.len() > MAX_LOG_SIZE);
+    append_line(store, PRESTARTER_LOG, too_big, message);
+}
+
+/// The same in the folder `prestarter-folder-cannot-be-used` beside this file, for the case
+/// that the folder of the game itself cannot be used: the reason is never lost.
+pub fn log_beside_this_file(message: &str) {
+    append_line(Path::new("prestarter-folder-cannot-be-used"), PRESTARTER_LOG, false, message);
+}
+
+fn append_line(store: &Path, name: &str, too_big: bool, message: &str) {
+    #[cfg(test)]
+    if !crate::config::may_touch(store) {
+        return;
+    }
+    let path = store.join(name);
     let _ = fs::create_dir_all(store);
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
@@ -328,13 +376,14 @@ mod tests {
         // The second instance may start the launcher for a moment while this one is ended:
         // in this test that start must never be a real one.
         let _no_launcher = crate::config::pretend_no_launcher();
-        std::env::set_var("PRETEND_SPAWN_FAILS", "1");
         let store = std::env::temp_dir().join(format!("prestarter-test-lock-{}", std::process::id()));
+        crate::config::pretend_folder_of_its_own(&store);
         let first = lock_instance(&store);
         assert!(matches!(first, Some(Some(_))));
         assert!(lock_instance(&store).is_none());
         drop(first);
         assert!(lock_instance(&store).is_some());
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 
@@ -377,7 +426,8 @@ mod tests {
         let bin = system.join("updates").join("jre-27.0.1.1-winX64").join("bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("java.exe"), b"").unwrap();
-        assert!(find_java_in(&system).is_some_and(|home| home.ends_with("jre-27.0.1.1-winX64")));
+        fs::write(bin.join("javaw.exe"), b"").unwrap();
+        assert!(find_java_in(&system).is_some_and(|home| home.ends_with(format!("jre-27.0.1.1-{}", crate::config::java_dir_suffix()))));
         // Java installed by this prestarter is not the Java of the launcher.
         let running = folders_of_the_running_java(&bin.join("javaw.exe")).unwrap();
         assert!(find_java_beside(running.0.clone(), running.1.clone(), &system).is_none());

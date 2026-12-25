@@ -66,15 +66,6 @@ fn get(url: &str, timeout: Option<Duration>, offset: u64) -> Result<Response> {
 
 /// The manifest from the first server that has a valid one, and the number of that server.
 /// An empty `public_key` means that signatures are not required.
-#[cfg(test)]
-pub mod pretend {
-    use super::Manifest;
-    /// The answer of a pretend server: `None` means it is not reachable.
-    pub static OFFER: std::sync::Mutex<Option<(Manifest, Vec<u8>)>> = std::sync::Mutex::new(None);
-    pub static REQUESTS: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
-    /// What `download_file` pretended to be interrupted with, if anything.
-    pub static INTERRUPTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-}
 
 pub fn fetch_manifest(
     base_urls: &[&str],
@@ -84,15 +75,14 @@ pub fn fetch_manifest(
 ) -> Result<(Manifest, usize)> {
     #[cfg(test)]
     {
-        let _ = (timeout, public_key);
-        if !crate::config::pretend_server() {
-            return real_fetch_manifest(base_urls, platform, timeout, public_key);
+        if !crate::config::pretend_real_server() {
+            let _ = (timeout, public_key);
+            crate::config::pretend_request();
+            return match crate::config::pretend_offered() {
+                Some((manifest, _)) => Ok((manifest, 0)),
+                None => Err(anyhow!("Request failed: {}/{} is not reachable", base_urls.first().unwrap_or(&""), platform)),
+            };
         }
-        *pretend::REQUESTS.lock().unwrap() += 1;
-        return match pretend::OFFER.lock().unwrap().as_ref() {
-            Some((manifest, _)) => Ok((manifest.clone(), 0)),
-            None => Err(anyhow!("Request failed: {}/{} is not reachable", base_urls.first().unwrap_or(&""), platform)),
-        };
     }
     #[allow(unreachable_code)]
     real_fetch_manifest(base_urls, platform, timeout, public_key)
@@ -145,47 +135,93 @@ fn verify_signature(public_key: &str, message: &[u8], signature: &str) -> Result
 const ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
-/// Download the archive and verify its size and checksum.
+/// Download the archive and verify its size and checksum. `keep` true continues an unfinished
+/// download in `dest`; false starts from the beginning with a new empty file.
 /// An interrupted download is continued from the bytes already in `dest`, also from a mirror.
 /// `base_urls` are tried in turn, starting with the first one.
 pub fn download_file(
     base_urls: &[&str],
     manifest: &Manifest,
     dest: &Path,
+    keep: bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
     #[cfg(test)]
     {
-        if !crate::config::pretend_server() {
-            return real_download_file(base_urls, manifest, dest, progress);
+        // The checks only ever write into their own scene, or into a folder beside the scene.
+        if !crate::config::in_pretend_or_alone() {
+            return Err(anyhow!("Cannot write {}", dest.display()));
         }
-        let archive = pretend::OFFER
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(_, archive)| archive.clone())
-            .ok_or_else(|| anyhow!("Request failed: the server is not reachable"))?;
-        // A manifest with this checksum stands for a damaged download.
-        if manifest.sha256 == "BAD" {
-            let _ = std::fs::write(dest, &archive);
-            return Err(anyhow!("Checksum mismatch: the downloaded Java archive is damaged"));
+        // Without `keep` the download starts from the beginning, as it does for real.
+        if !keep && crate::config::may_touch(dest.parent().unwrap_or(Path::new(""))) {
+            let _ = std::fs::remove_file(dest);
         }
-        std::fs::write(dest, &archive).with_context(|| format!("Cannot write {}", dest.display()))?;
-        progress(manifest.size, manifest.size);
-        return Ok(());
+        if !crate::config::pretend_real_server() {
+            if !crate::config::may_touch(dest.parent().unwrap_or(Path::new(""))) {
+                return Err(anyhow!("Cannot write {}", dest.display()));
+            }
+            if let Some(reason) = crate::config::pretend_interrupted() {
+                return Err(anyhow!(reason));
+            }
+            let archive = crate::config::pretend_offered()
+                .map(|(_, archive)| archive)
+                .ok_or_else(|| anyhow!("Request failed: the server is not reachable"))?;
+            std::fs::write(dest, &archive).with_context(|| format!("Cannot write {}", dest.display()))?;
+            // The same check as after a real download: size and checksum of what was written.
+            #[allow(unused_variables)]
+            if let Err(e) = verify_file(dest, manifest) {
+                #[cfg(test)]
+                if crate::config::may_touch(dest.parent().unwrap_or(Path::new(""))) {
+                    let _ = std::fs::remove_file(dest);
+                }
+                return Err(e);
+            }
+            progress(manifest.size, manifest.size);
+            return Ok(());
+        }
     }
     #[allow(unreachable_code)]
-    real_download_file(base_urls, manifest, dest, progress)
+    real_download_file(base_urls, manifest, dest, keep, progress)
+}
+
+/// The message of a download that does not match the manifest.
+pub const DAMAGED: &str = "Checksum mismatch: the downloaded Java archive is damaged";
+
+/// Whether the file on disk is the archive of the manifest: its size and its SHA-256.
+pub fn verify_file(path: &Path, manifest: &Manifest) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        hasher.update(&buffer[..n]);
+    }
+    if size != manifest.size || !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(&manifest.sha256) {
+        bail!(DAMAGED);
+    }
+    Ok(())
 }
 
 fn real_download_file(
     base_urls: &[&str],
     manifest: &Manifest,
     dest: &Path,
+    keep: bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
     let attempts = ATTEMPTS.max(2 * base_urls.len() as u32);
-    let mut file = open_partial(dest)?;
+    // Without `keep` the download starts from the beginning with a new empty file, whatever an
+    // earlier run left behind.
+    let mut file = if keep {
+        open_partial(dest)?
+    } else {
+        File::create(dest).with_context(|| format!("Cannot write {}", dest.display()))?
+    };
     let mut attempt = 1;
     loop {
         let base_url = base_urls[(attempt as usize - 1) % base_urls.len()];
@@ -290,7 +326,7 @@ fn download_attempt(
     }
     if !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(&manifest.sha256) {
         restart(file)?;
-        bail!("Checksum mismatch: the downloaded Java archive is damaged");
+        bail!(DAMAGED);
     }
     progress(downloaded, manifest.size);
     Ok(())

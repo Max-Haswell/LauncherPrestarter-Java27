@@ -4,7 +4,7 @@ use crate::{
     runner::java_executable_file,
     system::{check_free_space, free_space},
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use std::{
     fs::{self, File},
@@ -14,9 +14,11 @@ use std::{
 use tar::Archive;
 use zip::read::ZipArchive;
 
-const CURRENT_FILE: &str = "prestarter-java27.json";
+pub const CURRENT_FILE: &str = crate::runner::OUR_JAVA_FILE;
 /// Windows does not remove folders of an older version while its `javaw.exe` is still running.
 const REPLACED_PREFIX: &str = "prestarter-replaced-";
+/// Written into a Java folder while it is being put in place, removed when it is complete.
+const UNFINISHED_FILE: &str = "prestarter-unfinished";
 const TEMP_PREFIX: &str = "prestarter-tmp-";
 /// Marked so that the window can tell them to the player.
 const BUSY_REPLACE: &str = "Cannot replace the old Java. Close the launcher and the game, then retry";
@@ -48,18 +50,39 @@ fn find_java_home(dir: &Path) -> Option<PathBuf> {
 pub fn installed(store: &Path) -> Option<Installed> {
     // The checks see their scenes and nothing else on this computer.
     #[cfg(test)]
-    if !crate::config::in_pretend_or_alone() {
+    if !crate::config.may_touch(store) {
         return None;
     }
     let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
     let manifest: Manifest = serde_json::from_str(&json).ok()?;
     manifest.validate().ok()?;
     let java_home = find_java_home(&java_dir(store, &manifest))?;
+    // An installation that was never finished is no installation.
+    if java_home.join(UNFINISHED_FILE).exists() {
+        return None;
+    }
     Some(Installed { manifest, java_home })
+}
+
+/// The last Java of this prestarter as its manifest remembers it, whether it is usable or not.
+pub fn remembered(store: &Path) -> Option<Installed> {
+    // The checks see their scenes and nothing else on this computer.
+    #[cfg(test)]
+    if !crate::config.may_touch(store) {
+        return None;
+    }
+    let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
+    let manifest: Manifest = serde_json::from_str(&json).ok()?;
+    manifest.validate().ok()?;
+    Some(Installed { java_home: java_dir(store, &manifest), manifest })
 }
 
 /// Forget the current installation so that it gets downloaded again.
 pub fn invalidate(store: &Path) {
+    #[cfg(test)]
+    if !crate::config::may_touch(store) {
+        return;
+    }
     let _ = fs::remove_file(store.join(CURRENT_FILE));
 }
 
@@ -76,6 +99,11 @@ pub fn install(
     fs::create_dir_all(store)?;
     let archive = partial_file(store, manifest);
     if !allow_pending {
+        // Never a file of this computer in the checks: only a folder of their own.
+        #[cfg(test)]
+        if !crate::config::may_touch(store) {
+            return Err(anyhow!("Cannot use the folder {}", store.display()));
+        }
         let _ = fs::remove_file(&archive);
     }
     // The archive and about three times as much for the unpacked files.
@@ -104,7 +132,10 @@ fn install_from(
     on_extract: &mut Progress,
 ) -> Result<Installed> {
     let archive = partial_file(store, manifest);
-    download_file(base_urls, manifest, &archive, on_download)?;
+    download_file(base_urls, manifest, &archive, allow_pending, on_download)?;
+
+    // Only an archive that is exactly the one of the manifest is ever unpacked or installed.
+    crate::download::verify_file(&archive, manifest)?;
 
     let unpacked = temp.join("unpacked");
     fs::create_dir(&unpacked)?;
@@ -120,6 +151,7 @@ fn install_from(
     }
 
     let target = java_dir(store, manifest);
+    fs::write(root.join(UNFINISHED_FILE), b"")?;
     fs::create_dir_all(store.join("updates"))?;
     let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
     remove_if_exists(&replaced)?;
@@ -142,6 +174,9 @@ fn install_from(
     fs::write(&pending, serde_json::to_string_pretty(manifest)?)?;
     fs::rename(pending, store.join(CURRENT_FILE)).context(BUSY_MOVE)?;
 
+    let java_home = find_java_home(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
+    // The last step: from here on this Java counts as installed.
+    let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
     installed(store).ok_or_else(|| anyhow!("Java installation failed"))
 }
 
@@ -186,6 +221,10 @@ fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
 /// runs at a time, so none of them is in use. Java folders are never touched.
 /// Old versions of Java are removed too, as long as no game is still running from them.
 pub fn remove_temp_folders(store: &Path) {
+    #[cfg(test)]
+    if !crate::config::may_touch(store) {
+        return;
+    }
     for prefix in [TEMP_PREFIX, REPLACED_PREFIX] {
         for entry in entries_starting_with(store, prefix) {
             let _ = fs::remove_dir_all(entry);
@@ -272,14 +311,17 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{io::Write, net::TcpListener, thread};
 
-    fn temp_store(name: &str) -> PathBuf {
+    fn temp_store(name: &str) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
+        // These tests talk to a real server on this computer and see no launcher.
+        let alone = crate::config::pretend_no_launcher_beside_real_server();
         let dir = std::env::temp_dir().join(format!("prestarter-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        dir
+        crate::config::pretend_folder_of_its_own(&dir);
+        (dir, alone)
     }
 
-    fn java_path() -> &'static str {
-        if cfg!(windows) { "jre/bin/javaw.exe" } else { "jre/bin/java" }
+    fn java_path() -> String {
+        format!("jre/bin/{}", if cfg!(windows) { "javaw.exe" } else { "java" })
     }
 
     fn tar_gz(path: &str) -> Vec<u8> {
@@ -323,8 +365,8 @@ mod tests {
 
     #[test]
     fn installs_and_keeps_previous_java_when_update_fails() {
-        let store = temp_store("update");
-        let body = tar_gz(java_path());
+        let (store, _alone) = temp_store("update");
+        let body = tar_gz(&java_path());
         let first = manifest(&body);
         run(&store, body.clone(), &first).unwrap();
 
@@ -332,9 +374,11 @@ mod tests {
         broken.sha256 = "0".repeat(64);
         assert!(run(&store, body, &broken).is_err());
 
-        assert_eq!(installed(&store).unwrap().manifest.sha256, first.sha256);
-        let folder = format!("updates/jre-27.0.1-{}", java_dir_suffix());
+        let kept = installed(&store).expect("the first Java is kept");
+        assert_eq!(kept.manifest.sha256, first.sha256);
+            let folder = format!("updates/jre-27.0.1-{}", java_dir_suffix());
         assert!(store.join(folder).join("bin").is_dir());
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 
@@ -371,42 +415,45 @@ mod tests {
     #[test]
     fn continues_an_interrupted_download() {
         for (ranges, name) in [(true, "resume"), (false, "no-ranges")] {
-            let store = temp_store(name);
-            let body = tar_gz(java_path());
+            let (store, _alone) = temp_store(name);
+            let body = tar_gz(&java_path());
             let manifest = manifest(&body);
             let url = serve_interrupted(body, ranges);
             install(&store, &[&url], &manifest, true, &mut |_, _| {}, &mut |_, _| {}).unwrap();
             assert!(!partial_file(&store, &manifest).exists());
+            crate::config::pretend_folder_of_its_own_end();
             fs::remove_dir_all(store).unwrap();
         }
     }
 
     #[test]
     fn uses_a_mirror_when_the_main_server_is_down() {
-        let store = temp_store("mirror");
-        let body = tar_gz(java_path());
+        let (store, _alone) = temp_store("mirror");
+        let body = tar_gz(&java_path());
         let manifest = manifest(&body);
         let mirror = serve(body);
-        install(&store, &["http://127.0.0.1:1", &mirror], &manifest, true, &mut |_, _| {}, &mut |_, _| {})
+        install(&store, &["http://127.0.0.1:1", &mirror.as_str()], &manifest, true, &mut |_, _| {}, &mut |_, _| {})
             .unwrap();
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 
     #[test]
     fn removes_leftover_folders_only() {
-        let store = temp_store("leftovers");
+        let (store, _alone) = temp_store("leftovers");
         fs::create_dir_all(store.join(format!("{TEMP_PREFIX}1/unpacked"))).unwrap();
         fs::create_dir_all(store.join("updates")).unwrap();
         remove_temp_folders(&store);
         assert!(!store.join(format!("{TEMP_PREFIX}1")).exists());
         assert!(store.join("updates").exists());
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 
     #[test]
     fn forgets_an_unfinished_download_when_asked() {
-        let store = temp_store("fresh");
-        let body = tar_gz(java_path());
+        let (store, _alone) = temp_store("fresh");
+        let body = tar_gz(&java_path());
         let manifest = manifest(&body);
         let partial = partial_file(&store, &manifest);
         fs::create_dir_all(&store).unwrap();
@@ -414,17 +461,41 @@ mod tests {
         // The server is not contacted here: the old partial file is simply gone first.
         let _ = install(&store, &["http://127.0.0.1:1"], &manifest, false, &mut |_, _| {}, &mut |_, _| {});
         assert!(!partial.exists());
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 
     #[test]
     fn rejects_path_traversal() {
-        let store = temp_store("traversal");
+        let (store, _alone) = temp_store("traversal");
         let body = tar_gz("../escaped");
         let manifest = manifest(&body);
         assert!(run(&store, body, &manifest).is_err());
         assert!(!store.join("escaped").exists());
         assert!(installed(&store).is_none());
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn never_installs_java_from_an_archive_with_another_checksum() {
+        let (store, _alone) = temp_store("checksum");
+        let body = tar_gz(&java_path());
+        let mut other = manifest(&body);
+        other.sha256 = "0".repeat(64);
+        assert!(run(&store, body.clone(), &other).is_err());
+        let folder = store.join(format!("updates/jre-27.0.1-{}", java_dir_suffix()));
+        assert!(!folder.exists(), "nothing is unpacked");
+        assert!(installed(&store).is_none());
+
+        // The archive of another build under the name of this one: the same.
+        let mut renamed = manifest(&body);
+        renamed.filename = "jre-other.tar.gz".into();
+        let wrong = tar_gz("../escaped");
+        assert!(run(&store, wrong, &renamed).is_err());
+        assert!(!store.join("escaped").exists());
+        assert!(installed(&store).is_none());
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 
@@ -434,6 +505,7 @@ mod tests {
         let home = store.join("updates").join(format!("jre-{version}-winX64"));
         fs::create_dir_all(home.join("bin")).unwrap();
         fs::write(home.join("bin").join("java.exe"), b"java").unwrap();
+        fs::write(home.join("bin").join("javaw.exe"), b"java").unwrap();
         home
     }
 
@@ -447,9 +519,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn installs_beside_a_java_in_use_and_asks_nobody_to_delete_anything() {
-        let store = temp_store("in-use");
+        let (store, _alone) = temp_store("in-use");
         let old = launcher_java(&store, "27.0.0.1");
-        let body = tar_gz(java_path());
+        let body = tar_gz(&java_path());
         let new = manifest_of("27.0.1.1", &body);
         run(&store, body.clone(), &new).unwrap();
         assert!(old.join("bin").join("java.exe").is_file(), "the Java in use stays where it is");
@@ -467,21 +539,23 @@ mod tests {
             .filter(|name| name.starts_with(TEMP_PREFIX) || name.starts_with(REPLACED_PREFIX) || name.starts_with(PARTIAL_PREFIX))
             .collect();
         assert!(leftovers.is_empty(), "no leftovers: {leftovers:?}");
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn decides_which_java_in_use_may_stay() {
-        let store = temp_store("may-stay");
+        let (store, _alone) = temp_store("may-stay");
         let new = store.join("updates").join("jre-27.0.1.1-winX64");
         fs::create_dir_all(&new).unwrap();
         // No Java of ours installed: whatever is there is the Java of the launcher.
         assert!(!may_stay_in_use(&store, &new));
-        let body = tar_gz(java_path());
+        let body = tar_gz(&java_path());
         run(&store, body.clone(), &manifest_of("27.0.0.1", &body)).unwrap();
         assert!(may_stay_in_use(&store, &new), "our Java of another version is there");
         assert!(!may_stay_in_use(&store, &store.join("updates").join("jre-27.0.0.1-winX64")), "not for our own Java");
+        crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
 

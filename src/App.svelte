@@ -76,7 +76,8 @@
         copied = true;
     }
 
-    async function startDownload(reinstall = false, fresh = false) {
+    /** `onlyInstalled` true starts the launcher with the Java of the installed launcher: nothing is downloaded or replaced. */
+    async function startDownload(reinstall = false, fresh = false, onlyInstalled = false) {
         copied = false;
         stage = "check";
         percent = null;
@@ -85,7 +86,7 @@
         speed = 0;
         sample = { time: performance.now(), bytes: 0 };
         try {
-            await invoke("start_download", { reinstall, fresh, useSystem: true });
+            await invoke("start_download", { reinstall, fresh, useSystem: true, onlyInstalled });
         } catch (e) {
             error = String(e);
         }
@@ -155,7 +156,7 @@
                     <button class="mc-button" onclick={() => startDownload(true, canStartOver(error))}>{t.reinstall}</button>
                 {/if}
                 {#if canUseInstalled(error)}
-                    <button class="mc-button" onclick={() => startDownload()}>{t.installedJava}</button>
+                    <button class="mc-button" onclick={() => startDownload(false, false, true)}>{t.installedJava}</button>
                 {/if}
                 <button class="mc-button" onclick={() => invoke("open_logs")}>{t.openLogs}</button>
                 <button class="mc-button" onclick={copyError}>{copied ? t.copied : t.copy}</button>

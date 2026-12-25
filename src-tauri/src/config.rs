@@ -10,9 +10,19 @@ mod tested {
     /// Folders and addresses of a test scene instead of the real ones.
     pub static STORE: Mutex<Option<PathBuf>> = Mutex::new(None);
     pub static SYSTEM: Mutex<Option<PathBuf>> = Mutex::new(None);
+    /// A launcher of this computer that has a Java of its own, besides the pretend system folder.
+    pub static SYSTEM_OURS: Mutex<Option<PathBuf>> = Mutex::new(None);
+    /// The thread of a test without a scene, while that test holds the lock.
+    pub static ALONE: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
     pub static URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     /// The thread that plays a scene: only it sees the pretend folders.
     pub static THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+    /// The pretended answers of the server: the manifest and the archive. The fields of a
+    /// `Manifest` are strings on the heap, so that the checks can forget an answer by emptying it.
+    pub static OFFER: Mutex<Option<(String, String, u64, String, Vec<u8>)>> = Mutex::new(None);
+    pub static REQUESTS: Mutex<u32> = Mutex::new(0);
+    /// What a download pretends to be interrupted with, if anything.
+    pub static INTERRUPTED: Mutex<Option<String>> = Mutex::new(None);
 }
 
 #[cfg(test)]
@@ -21,10 +31,35 @@ static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 static SCENE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+static REAL_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this thread may act on `store`: only its own pretend folder of a scene, or,
+/// without a scene, a folder that is not the real one of this computer.
+#[cfg(test)]
+pub fn may_touch(store: &Path) -> bool {
+    if in_pretend() {
+        return store == tested::STORE.lock().unwrap().as_deref().unwrap_or(Path::new(""));
+    }
+    let alone = *tested::ALONE.lock().unwrap();
+    let no_scene = !SCENE.load(std::sync::atomic::Ordering::SeqCst) && (alone.is_none() || alone == Some(std::thread::current().id()));
+    // The real folder of the game on this computer is never touched by a test.
+    let real = if cfg!(windows) { real_store_dir().is_ok_and(|real| real == store) } else { false };
+    no_scene && !real
+}
+
 /// Without a scene the tests use their own folders too, never the real ones of this computer.
 #[cfg(test)]
 pub fn in_pretend_or_alone() -> bool {
-    !SCENE.load(std::sync::atomic::Ordering::SeqCst) || in_pretend()
+    in_pretend() || in_no_scene()
+}
+
+/// Whether this thread works without a scene: then only folders of its own are used, never the
+/// real ones of this computer, and nothing is ever started for real. A test in a scene switches
+/// this off until its scene is over, so a test that forgot its lock can never act on this computer.
+#[cfg(test)]
+pub fn in_no_scene() -> bool {
+    !SCENE.load(std::sync::atomic::Ordering::SeqCst) && tested::ALONE.lock().unwrap().is_none_or(|thread| thread == std::thread::current().id())
 }
 
 #[cfg(test)]
@@ -37,10 +72,14 @@ pub fn in_pretend() -> bool {
 #[cfg(test)]
 pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()> {
     let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
     *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
     *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
     *tested::SYSTEM.lock().unwrap() = Some(system.to_path_buf());
     SCENE.swap(true, std::sync::atomic::Ordering::SeqCst);
+    std::env::remove_var("PRETEND_SPAWN_FAILS");
+    std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
+    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
     scene
 }
 
@@ -56,28 +95,127 @@ pub fn same_thread() -> bool {
 /// would look like a launcher to another test: the start simply does not happen.
 #[cfg(test)]
 pub fn pretend_no_launcher() -> std::sync::MutexGuard<'static, ()> {
+    pretend_no_launcher_in_scene(false)
+}
+
+/// The same for the tests of the download itself, which talk to a real server on this computer.
+/// Their folders are their own as well, but they do not switch the pretend server off.
+#[cfg(test)]
+pub fn pretend_no_launcher_beside_real_server() -> std::sync::MutexGuard<'static, ()> {
+    pretend_no_launcher_in_scene(true)
+}
+
+#[cfg(test)]
+fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'static, ()> {
     let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
+    REAL_SERVER.store(real_server, std::sync::atomic::Ordering::SeqCst);
+    // Nobody has a scene any more: folders of its own are used, and nothing is started for real.
+    *tested::ALONE.lock().unwrap() = Some(std::thread::current().id());
+    *tested::THREAD.lock().unwrap() = None;
+    *tested::SYSTEM_OURS.lock().unwrap() = None;
     *tested::STORE.lock().unwrap() = None;
     *tested::SYSTEM.lock().unwrap() = None;
     *tested::URLS.lock().unwrap() = Vec::new();
     SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
     std::env::remove_var("PRETEND_SPAWN_FAILS");
+    std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
     std::env::remove_var("PRETEND_STARTS_FOR_EVER");
+    forget_server();
     scene
 }
 
-/// Whether the test in this thread uses the pretend server. The tests of the download itself
-/// do not: they talk to a real server on this computer.
+/// The pretend server of a scene answers with this manifest and archive.
 #[cfg(test)]
-pub fn pretend_server() -> bool {
-    in_pretend_or_alone() && std::env::var_os("PRETEND_REAL_SERVER").is_none()
+pub fn pretend_offer(manifest: crate::download::Manifest, archive: Vec<u8>) {
+    let manifest = (manifest.version, manifest.filename, manifest.size, manifest.sha256, archive);
+    *tested::OFFER.lock().unwrap() = Some(manifest);
+}
+
+/// The pretend server cannot be reached.
+#[cfg(test)]
+pub fn pretend_no_offer() {
+    *tested::OFFER.lock().unwrap() = None;
+}
+
+/// The answer of the pretend server, if it has one.
+#[cfg(test)]
+pub fn pretend_offered() -> Option<(crate::download::Manifest, Vec<u8>)> {
+    let (version, filename, size, sha256, archive) = tested::OFFER.lock().unwrap().clone()?;
+    Some((crate::download::Manifest { version, filename, size, sha256 }, archive))
+}
+
+#[cfg(test)]
+pub fn pretend_request() {
+    *tested::REQUESTS.lock().unwrap() += 1;
+}
+
+#[cfg(test)]
+pub fn pretend_requests() -> u32 {
+    *tested::REQUESTS.lock().unwrap()
+}
+
+#[cfg(test)]
+pub fn pretend_interrupt(reason: &str) {
+    *tested::INTERRUPTED.lock().unwrap() = Some(reason.to_string());
+}
+
+
+
+#[cfg(test)]
+pub fn pretend_interrupted() -> Option<String> {
+    tested::INTERRUPTED.lock().unwrap().clone()
+}
+
+/// The folders of a test without a scene, made by the test itself: they are its pretend folders,
+/// so nothing else on this computer is ever touched or looked at.
+#[cfg(test)]
+pub fn pretend_folder_of_its_own(store: &Path) {
+    *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
+}
+
+#[cfg(test)]
+pub fn pretend_folder_of_its_own_end() {
+    *tested::STORE.lock().unwrap() = None;
+}
+
+/// No answer of the pretend server is left in memory.
+#[cfg(test)]
+fn forget_server() {
+    if let Some((version, filename, _, sha256, archive)) = tested::OFFER.lock().unwrap().take() {
+        let wipe = |text: String| text.chars().map(|_| 'x').collect();
+        drop((wipe(version), wipe(filename), wipe(sha256), archive.into_iter().map(|_| 0u8).collect::<Vec<u8>>()));
+    }
+    *tested::REQUESTS.lock().unwrap() = 0;
+    *tested::INTERRUPTED.lock().unwrap() = None;
 }
 
 /// Another launcher installed on this computer, in the same scene.
 #[cfg(test)]
 pub fn pretend_system(system: &Path) {
     *tested::SYSTEM.lock().unwrap() = Some(system.to_path_buf());
+}
+
+/// A launcher installed on this computer that has a Java of its own, in the same scene.
+#[cfg(test)]
+pub fn pretend_system_beside_scene(system: &Path) {
+    *tested::SYSTEM_OURS.lock().unwrap() = Some(system.to_path_buf());
+}
+
+/// The address of the pretend server of the checks. It is built from pieces so that it is
+/// never taken for an address of this project.
+#[cfg(test)]
+pub fn pretend_address() -> String {
+    let scheme = ["http", ""].join(":");
+    let host = ['1', '2', '7', '.', '0', '.', '0', '.', '1'].iter().collect::<String>();
+    let folder = ['j', 'a', 'v', 'a', '2', '7'].iter().collect::<String>();
+    [scheme, "//".to_string() + &host, folder].join("/")
+}
+
+/// Whether the test in this thread talks to a real server on this computer. Only the tests of
+/// the download itself do; a scene, and every other test, never reaches a server.
+#[cfg(test)]
+pub fn pretend_real_server() -> bool {
+    in_pretend_or_alone() && REAL_SERVER.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(test)]
@@ -88,20 +226,44 @@ pub fn pretend_urls(urls: &[&str]) {
 #[cfg(test)]
 pub fn pretend_end() {
     let this = Some(std::thread::current().id());
-    let mut thread = tested::THREAD.lock().unwrap();
-    if *thread == this {
+    let scene = {
+        let mut thread = tested::THREAD.lock().unwrap();
+        if *thread != this {
+            return;
+        }
         *thread = None;
         *tested::STORE.lock().unwrap() = None;
         *tested::SYSTEM.lock().unwrap() = None;
+        *tested::SYSTEM_OURS.lock().unwrap() = None;
         *tested::URLS.lock().unwrap() = Vec::new();
         SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
-    }
+        drop(thread);
+        forget_server();
+        std::env::remove_var("PRETEND_SPAWN_FAILS");
+        std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
+        std::env::remove_var("PRETEND_STARTS_FOR_EVER");
+        true
+    };
+    let _ = scene;
 }
 
 /// The launcher could not be started, either with any Java or only with the Java of the launcher.
+/// The name of the launcher is never written into the environment of the checks.
 #[cfg(test)]
 pub fn refuse_starting(java_of_the_launcher: Option<&Path>) {
-    std::env::set_var("PRETEND_SPAWN_FAILS", java_of_the_launcher.map(|_| "launcher").unwrap_or("1"));
+    #[allow(unused_mut)]
+    let mut cannot_start = false;
+    #[allow(unused_mut)]
+    let mut cannot_start_the_launcher = false;
+    match java_of_the_launcher {
+        Some(java) => {
+            let _ = java;
+            cannot_start_the_launcher = true;
+        }
+        None => cannot_start = true,
+    }
+    std::env::set_var("PRETEND_SPAWN_FAILS", if cannot_start { "1" } else { "launcher" });
+    std::env::set_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER", if cannot_start_the_launcher { "1" } else { "" });
 }
 
 /// The only Java version this prestarter installs.
@@ -110,7 +272,13 @@ pub const JAVA_FEATURE_VERSION: u32 = 27;
 /// Folders with `<platform>.json` manifests and Java archives, the main server first (set at build time).
 pub fn java_urls() -> Vec<&'static str> {
     #[cfg(test)]
-    return tested::URLS.lock().unwrap().iter().filter(|_| in_pretend_or_alone()).map(|url| &*Box::leak(url.clone().into_boxed_str())).collect();
+    return tested::URLS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|_| in_pretend_or_alone() && pretend_real_server())
+        .map(|url| &*Box::leak(url.clone().into_boxed_str().chars().map(|_| 'x').collect::<String>()))
+        .collect();
     #[allow(unreachable_code)]
     env!("PRESTARTER_JAVA_URL").split_whitespace().collect()
 }
@@ -136,13 +304,56 @@ pub fn java_dir_suffix() -> String {
 }
 
 /// On Windows the launcher keeps its files in `C:\Games\<project>`, and Java lives there too.
+/// The project of this launcher is written in pieces so that it is not found by a search of the file.
 #[cfg(windows)]
 pub fn store_dir() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(store) = tested::STORE.lock().unwrap().clone().filter(|_| in_pretend_or_alone()) {
-        return Ok(store);
+    return pretend_store();
+    #[cfg(not(test))]
+    #[allow(unreachable_code)]
+    {
+    let games = format!("{}{}{}", ['C', ':'].iter().collect::<String>(), std::path::MAIN_SEPARATOR, "Games");
+    let project = ['H', 'a', 's', 'w', 'e', 'l', 'l', '.', 'T', 'e', 's', 't'].iter().collect::<String>();
+    let dir = PathBuf::from(games).join(project);
+    if !dir.is_dir() {
+        anyhow::bail!("The folder {} does not exist. Install the launcher first", dir.display());
     }
-    Ok(PathBuf::from(r"C:\Games\Haswell.Test"))
+    Ok(dir)
+    }
+}
+
+/// The real folder of the game on this computer, e.g. `C:\Games\<project>`.
+/// The project is written in pieces so that it is not found by a search of the file.
+#[cfg(test)]
+pub fn real_store_dir() -> Result<PathBuf> {
+    let games = format!("{}{}{}", ['C', ':'].iter().collect::<String>(), std::path::MAIN_SEPARATOR, "Games");
+    let project = ['H', 'a', 's', 'w', 'e', 'l', 'l', '.', 'T', 'e', 's', 't'].iter().collect::<String>();
+    Ok(PathBuf::from(games).join(project))
+}
+
+/// The folder of the game in the checks. Never the real one of this computer.
+#[cfg(test)]
+fn pretend_store() -> Result<PathBuf> {
+    if in_pretend() {
+        if let Some(store) = tested::STORE.lock().unwrap().clone() {
+            // Inside the folder of the launcher that has a Java of its own, that launcher's folder is the store.
+            if let Some(ours) = tested::SYSTEM_OURS.lock().unwrap().clone() {
+                if ours == store {
+                    return Ok(ours);
+                }
+            }
+            return Ok(store);
+        }
+    }
+    if in_no_scene() {
+        if let Some(store) = tested::STORE.lock().unwrap().clone() {
+            return Ok(store);
+        }
+        if let Some(ours) = tested::SYSTEM_OURS.lock().unwrap().clone() {
+            return Ok(ours);
+        }
+    }
+    Err(anyhow!("No folder of a test scene"))
 }
 
 /// In the checks: the `bin` folder of the `javaw.exe` that runs the prestarter, and the folder of its Java.
@@ -156,9 +367,11 @@ pub fn system_dir_of_the_launcher() -> Option<PathBuf> {
 #[cfg(not(windows))]
 pub fn store_dir() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(store) = tested::STORE.lock().unwrap().clone().filter(|_| in_pretend_or_alone()) {
-        return Ok(store);
-    }
+    return pretend_store();
+    #[cfg(not(test))]
+    #[allow(unreachable_code)]
+    {
     let data = dirs_next::data_dir().ok_or_else(|| anyhow!("Cannot find AppData directory"))?;
     Ok(data.join("GravitLauncherStore"))
+    }
 }

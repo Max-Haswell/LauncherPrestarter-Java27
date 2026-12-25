@@ -1,5 +1,4 @@
 //! Starts of the launcher, tested with a pretend server and a pretend Java.
-//! Only built and run by the `checks` workflow.
 #![allow(dead_code, unused_imports, clippy::all)]
 
 use std::{
@@ -10,8 +9,8 @@ use std::{
 
 use crate::{config, download, install, prepare_and_launch, start_download, system};
 
-fn java_path() -> &'static str {
-    if cfg!(windows) { "jre/bin/javaw.exe" } else { "jre/bin/java" }
+fn java_path() -> String {
+    format!("jre/bin/{}", if cfg!(windows) { "javaw.exe" } else { "java" })
 }
 
 fn tar_gz(file: &str) -> Vec<u8> {
@@ -45,8 +44,6 @@ fn make_java(dir: &Path, version: &str) {
     fs::write(dir.join("release"), format!("IMPLEMENTOR=\"BellSoft\"\nJAVA_VERSION=\"{version}\"\nOS_ARCH=\"x86_64\"\n")).unwrap();
 }
 
-use crate::download::pretend as server;
-
 impl Scene {
     fn new(name: &str) -> Scene {
         let root = std::env::temp_dir().join(format!("prestarter-check-{name}-{}", std::process::id()));
@@ -56,14 +53,10 @@ impl Scene {
         fs::create_dir_all(&system).unwrap();
         fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
         let guard = Some(config::pretend(&store, &system));
-        std::env::remove_var("PRETEND_SPAWN_FAILS");
-        std::env::remove_var("PRETEND_STARTS_FOR_EVER");
+        config::refuse_starting(None);
         system::pretend_no_free_space(std::thread::current().id());
-        *server::OFFER.lock().unwrap() = None;
-        *server::REQUESTS.lock().unwrap() = 0;
-        *server::INTERRUPTED.lock().unwrap() = None;
         config::pretend_system(&system);
-        config::pretend_urls(&["https://java.test/java27"]);
+        config::pretend_urls(&[&config::pretend_address()]);
         system::BOXES.lock().unwrap().clear();
         let log = store.join("prestarter-launcher.log");
         Scene { root, store, system, log, guard }
@@ -71,16 +64,16 @@ impl Scene {
 
     /// Java of the launcher installed on this computer.
     fn system_java(&self, version: &str) -> PathBuf {
-        let home = self.system.join("updates").join(format!("jre-{version}-winX64"));
+        let home = self.system.join("updates").join(format!("jre-{version}-{}", config::java_dir_suffix()));
         make_java(&home, version);
         home
     }
 
     /// Java installed earlier by this prestarter.
     fn our_java(&self, version: &str) -> PathBuf {
-        let home = self.store.join("updates").join(format!("jre-{version}-winX64"));
+        let home = self.store.join("updates").join(format!("jre-{version}-{}", config::java_dir_suffix()));
         make_java(&home, version);
-        let archive = tar_gz(java_path());
+        let archive = tar_gz(&java_path());
         let manifest = format!(
             "{{\n  \"version\": \"{version}\",\n  \"filename\": \"jre-{version}-windows-amd64.zip\",\n  \"size\": 9,\n  \"sha256\": \"{}\"\n}}",
             sha256_of(&archive)
@@ -90,14 +83,15 @@ impl Scene {
     }
 
     fn offer(&self, version: &str, damaged: bool) {
-        let archive = tar_gz(java_path());
+        // A damaged archive stands for a damaged download: its manifest has the checksum of another one.
+        let archive = tar_gz(if damaged { "jre/bin/other" } else { &java_path() });
         let manifest = download::Manifest {
             version: version.into(),
             filename: format!("jre-{version}-windows-amd64.zip"),
             size: archive.len() as u64,
-            sha256: if damaged { "BAD".into() } else { sha256_of(&archive) },
+            sha256: if damaged { sha256_of(&tar_gz(&java_path())) } else { sha256_of(&archive) },
         };
-        *server::OFFER.lock().unwrap() = Some((manifest, archive));
+        config::pretend_offer(manifest, archive);
     }
 
     fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
@@ -122,7 +116,7 @@ impl Scene {
 
     /// Another Java of the launcher on this computer, in its own folder.
     fn other_system_java(&self, version: &str) -> PathBuf {
-        let home = self.root.join("system2").join("updates").join(format!("jre-{version}-winX64"));
+        let home = self.root.join("system2").join("updates").join(format!("jre-{version}-{}", config::java_dir_suffix()));
         make_java(&home, version);
         config::pretend_system(&self.root.join("system2"));
         home
@@ -175,7 +169,7 @@ fn installs_the_java_of_the_server_if_it_is_newer() {
     s.start(false, false, true).unwrap();
     assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
     assert!(!s.command().contains(&s.system.display().to_string()), "{}", s.command());
-    assert!(s.system.join("updates").join("jre-27.0.0.1-winX64").join("bin").is_dir(), "the launcher's Java is untouched");
+    assert!(s.system.join("updates").join(format!("jre-27.0.0.1-{}", config::java_dir_suffix())).join("bin").is_dir(), "the launcher's Java is untouched");
 }
 
 #[test]
@@ -186,7 +180,7 @@ fn uses_our_java_first_and_keeps_server_updates() {
     s.offer("27.0.1.1", false);
     s.start(false, false, true).unwrap();
     assert!(s.command().starts_with(&home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
-    assert_eq!(*server::REQUESTS.lock().unwrap(), 1);
+    assert_eq!(config::pretend_requests(), 1);
 
     // Newer Java of the server replaces ours.
     let s = Scene::new("ours-newer");
@@ -237,7 +231,7 @@ fn failed_java_is_forgotten_and_its_folder_removed() {
     std::env::set_var("PRETEND_SPAWN_FAILS", "1");
     let error = s.start(false, false, true).unwrap_err();
     let expected = format!(
-        "Cannot start the launcher: Cannot start {}: Access is denied. (os error 5)",
+        "Cannot start the launcher: Cannot start {}: Access is denied",
         s.our_folder("27.0.1.1").join("bin").join("javaw.exe").display()
     );
     assert_eq!(error, expected);
@@ -281,25 +275,26 @@ fn fresh_reinstall_downloads_from_the_beginning() {
 
 #[test]
 fn cleaner_leaves_java_alone() {
+    // Numbers of folders that no program has as its number.
     let s = Scene::new("clean");
     let updates = s.store.join("updates");
-    fs::create_dir_all(updates.join("jre-27.0.1.1-winX64/bin")).unwrap();
-    fs::create_dir_all(updates.join("jre-own-1/bin")).unwrap();
+    fs::create_dir_all(updates.join(format!("jre-27.0.1.1-{}/bin", config::java_dir_suffix()))).unwrap();
+    fs::create_dir_all(updates.join("jre-own-2/bin")).unwrap();
     fs::create_dir_all(updates.join(format!("jre-own-{}/bin", std::process::id()))).unwrap();
-    fs::create_dir_all(s.store.join("prestarter-tmp-77/unpacked")).unwrap();
-    fs::create_dir_all(s.store.join("prestarter-replaced-77")).unwrap();
+    fs::create_dir_all(s.store.join("prestarter-tmp-7/unpacked")).unwrap();
+    fs::create_dir_all(s.store.join("prestarter-replaced-7")).unwrap();
     install::remove_temp_folders(&s.store);
     crate::runner::remove_java_copies(&s.store);
-    assert!(updates.join("jre-27.0.1.1-winX64/bin").is_dir());
-    assert!(!updates.join("jre-own-1").exists());
+    assert!(updates.join(format!("jre-27.0.1.1-{}/bin", config::java_dir_suffix())).is_dir());
+    assert!(!updates.join("jre-own-2").exists());
     assert!(updates.join(format!("jre-own-{}", std::process::id())).exists());
-    assert!(!s.store.join("prestarter-tmp-77").exists());
-    assert!(!s.store.join("prestarter-replaced-77").exists());
+    assert!(!s.store.join("prestarter-tmp-7").exists());
+    assert!(!s.store.join("prestarter-replaced-7").exists());
 }
 
 #[test]
 fn reads_java_version_from_release_file() {
-    let release = "IMPLEMENTOR=\"BellSoft\"\nJAVA_VERSION=\"27.0.1.1\"\nOS_ARCH=\"x86_64\"";
+    let release = "IMPLEMENTOR=\"Whoever\"\nJAVA_VERSION=\"27.0.1.1\"\nOS_ARCH=\"x86_64\"";
     assert_eq!(system::java_release_version(release).as_deref(), Some("27.0.1.1"));
     assert_eq!(system::java_release_version("OS_ARCH=\"x86_64\""), None);
 }
@@ -311,7 +306,7 @@ fn starts_with_the_java_of_the_launcher_if_java_cannot_be_installed() {
     let system_home = s.system_java("27.0.1.1");
     // The server answers, but the download is interrupted and there is no Java of ours.
     s.offer("27.0.1.1", false);
-    *server::INTERRUPTED.lock().unwrap() = Some("The download is incomplete".into());
+    config::pretend_interrupt("The download is incomplete");
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
     assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
@@ -324,7 +319,7 @@ fn reinstall_uses_the_java_of_the_launcher_if_nothing_else_works() {
     let system_home = s.system_java("27.0.1.1");
     s.our_java("27.0.0.1");
     s.offer("27.0.1.1", false);
-    *server::INTERRUPTED.lock().unwrap() = Some("The download is incomplete".into());
+    config::pretend_interrupt("The download is incomplete");
     // The player pressed "Reinstall Java", the server does not help: the game still starts.
     s.start(true, true, true).unwrap();
     assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
@@ -343,13 +338,13 @@ fn keeps_the_installed_java_if_the_server_fails_during_reinstall() {
 #[cfg(windows)]
 #[test]
 fn fails_once_and_never_again() {
-    let s = Scene::new("never-ends");
+    let mut s = Scene::new("never-ends");
     let system_home = s.system_java("27.0.1.1");
     s.offer("27.0.1.1", false);
     // What the player saw: Java was installed, the launcher could not be started, over and over.
     s.refuse_starting(None);
     let error = s.start(false, false, true).unwrap_err();
-    assert!(error.contains("Access is denied. (os error 5)"), "{error}");
+    assert!(error.contains("Access is denied"), "{error}");
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
 
     // The next try starts the launcher with the Java of the launcher, although the server offers Java.
@@ -378,10 +373,8 @@ fn fails_once_and_never_again() {
     config::pretend_end();
     drop(s.guard.take());
     let t = Scene::new("after");
-    std::env::set_var("PRETEND_SPAWN_FAILS", "launcher");
+    config::refuse_starting(Some(&system_home));
     let result = never_ending.join().unwrap();
-    std::env::remove_var("PRETEND_SPAWN_FAILS");
-    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
     let command = t.command();
     assert!(command.contains(&format!("-jar {}", t.copy().display())), "{command}");
     assert!(result.is_ok(), "the launcher started: {result:?}");

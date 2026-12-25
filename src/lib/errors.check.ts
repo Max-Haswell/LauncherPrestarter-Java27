@@ -18,10 +18,22 @@ report("Cannot move Java into place. Close the launcher and the game, then retry
 report("Cannot unpack C:\\Games\\Haswell.Test\\a.dll: Access is denied. (os error 5)", "locked", /Переустановить|Reinstall/, true);
 report("Cannot start C:\\x\\javaw.exe", "locked", /Переустановить|Reinstall/, true);
 report("Cannot start the launcher: Cannot start C:\\x\\javaw.exe", "nostart", /не запустился|did not start/, true);
-if (!canUseInstalled("Cannot start the launcher") || canUseInstalled("No launcher inside this file.")) {
+if (
+    !canUseInstalled("Cannot start the launcher") ||
+    !canUseInstalled("Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)") ||
+    !canUseInstalled("Something else") ||
+    canUseInstalled("No launcher inside this file.") ||
+    canUseInstalled("Not enough disk space: 500 MB needed, 10 MB free")
+) {
     throw new Error("Wrong decision about the installed Java");
 }
 report("Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)", "access", /администратора|administrator/, false);
+// A player is never asked to delete anything by hand.
+for (const message of ["Cannot unpack C:\\Games\\Haswell.Test\\a.dll: Access is denied. (os error 5)", "Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)", "Cannot start the launcher: Cannot start C:\\x\\javaw.exe", "Something else"]) {
+    if (/удал|delete/i.test(texts.ru.explain(message) + texts.en.explain(message))) {
+        throw new Error(`Asks the player to delete something: ${message}`);
+    }
+}
 report("Checksum mismatch: the downloaded Java archive is damaged", "damaged", /с ошибкой|correctly/, true);
 report("Download is incomplete: 5 of 9 bytes", "interrupted", /оборвалась|lost/, false);
 report("No launcher inside this file.", "empty", /нет лаунчера|no launcher/, false);
@@ -31,6 +43,7 @@ if (!canStartOver("Cannot start x") || canStartOver("Request failed: x")) {
     throw new Error("Wrong decision about starting the download over");
 }
 if (localize("Cannot start C:\\x\\javaw.exe: Access is denied. (os error 5)", "ru") !== "Cannot start C:\\x\\javaw.exe: Отказано в доступе. (os error 5)" ||
+    localize("Cannot start C:\\x\\javaw.exe: Access is denied", "ru") !== "Cannot start C:\\x\\javaw.exe: Отказано в доступе" ||
     localize("Cannot start C:\\x\\javaw.exe: Access is denied. (os error 5)", "en") !== "Cannot start C:\\x\\javaw.exe: Access is denied. (os error 5)") {
     throw new Error("Wrong translation of the technical message");
 }

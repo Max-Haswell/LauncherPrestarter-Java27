@@ -23,7 +23,10 @@ export function saveLanguage(language: Language) {
 /** Technical messages of the prestarter in the language of the window. */
 export function localize(message: string, language: Language) {
     if (language !== "ru") return message;
-    return message.replace(": Access is denied.", ": Отказано в доступе.").replace("Access is denied. (os error 5)", "Отказано в доступе. (os error 5)");
+    return message
+        .replaceAll(": Access is denied.", ": Отказано в доступе.")
+        .replaceAll("Access is denied. (os error 5)", "Отказано в доступе. (os error 5)")
+        .replaceAll("Access is denied", "Отказано в доступе");
 }
 
 const kinds = [
@@ -44,9 +47,11 @@ const kinds = [
 
 export type ErrorKind = (typeof kinds)[number][1] | "other";
 
-/** The Java of an installed launcher can still start it. */
+/** The Java of an installed launcher can still start it: the window offers to use it, without downloading anything. */
 export function canUseInstalled(message: string) {
-    return ["locked", "nostart", "damaged", "busy", "interrupted", "offline", "missing", "untrusted"].includes(errorKind(message));
+    return ["access", "locked", "nostart", "damaged", "busy", "interrupted", "offline", "missing", "untrusted", "other"].includes(
+        errorKind(message),
+    );
 }
 
 export function errorKind(message: string): ErrorKind {
@@ -70,28 +75,28 @@ const errors = {
         damaged: "Java скачалась с ошибкой. Попробуйте ещё раз.",
         offline: "Не удалось связаться с сервером. Проверьте интернет.",
         empty: "Java установлена, но в этом файле нет лаунчера.",
-        busy: "Java занята. Закройте лаунчер и игру и повторите.",
+        busy: "Файлы Java заняты. Закройте игру и нажмите «Повторить»: нужное сделается само.",
         interrupted: "Связь оборвалась. Проверьте интернет и повторите: загрузка продолжится.",
         space: "Не хватает места на диске. Освободите немного и повторите.",
         untrusted: "Файлы Java на сервере не прошли проверку. Сообщите администрации.",
-        nostart: "Лаунчер не запустился. Попробуйте ещё раз или переустановите Java.",
-        locked: "Не удалось записать файлы Java. Закройте игру, затем нажмите «Переустановить Java». Если не поможет, отключите антивирус.",
-        access: "Нет доступа к папке C:\\Games\\Haswell.Test. Запустите лаунчер от имени администратора.",
-        other: "Не удалось подготовить Java. Если не поможет, пришлите ошибку администрации.",
+        nostart: "Лаунчер не запустился. Нажмите «Повторить» или «Переустановить Java».",
+        locked: "Не удалось записать файлы Java. Закройте игру и нажмите «Повторить». Если не поможет, отключите антивирус.",
+        access: "Нет доступа к папке игры. Нажмите «Повторить», а затем запустите лаунчер от имени администратора.",
+        other: "Не удалось подготовить Java. Нажмите «Повторить»; если не поможет, пришлите ошибку администрации.",
     },
     en: {
         missing: "The Java files are not on the server yet.",
         damaged: "Java was not downloaded correctly. Please try again.",
         offline: "Cannot reach the server. Check your internet connection.",
         empty: "Java is installed, but this file has no launcher inside.",
-        busy: "Java is in use. Close the launcher and the game, then retry.",
+        busy: "The Java files are in use. Close the game and press Retry: the rest is done for you.",
         interrupted: "The connection was lost. Retry to continue the download.",
         space: "Not enough disk space. Free up some and try again.",
         untrusted: "The Java files on the server failed the check. Tell the administration.",
-        nostart: "The launcher did not start. Try again or reinstall Java.",
-        locked: "Could not write the Java files. Close the game, then press “Reinstall Java”. If that does not help, turn the antivirus off.",
-        access: "No access to the folder C:\\Games\\Haswell.Test. Run the launcher as administrator.",
-        other: "Could not prepare Java. If retrying does not help, send this error to the administration.",
+        nostart: "The launcher did not start. Press Retry or “Reinstall Java”.",
+        locked: "Could not write the Java files. Close the game and press Retry. If that does not help, turn the antivirus off.",
+        access: "No access to the game folder. Press Retry, then run the launcher as administrator.",
+        other: "Could not prepare Java. Press Retry; if that does not help, send this error to the administration.",
     },
 };
 
