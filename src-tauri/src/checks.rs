@@ -142,10 +142,10 @@ impl Scene {
     fn begin(&self, reinstall: bool, fresh: bool, use_system: bool) -> Start {
         let _ = &self.guard;
         eprintln!("start: preparing");
-        let (done, started) = std::sync::mpsc::channel();
+        let (finish, done) = std::sync::mpsc::channel();
         let _ = std::thread::spawn(move || {
             let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {}).map_err(|e| format!("{e:#}"));
-            let _ = done.send(result);
+            let _ = finish.send(result);
         });
         Start { done }
     }
