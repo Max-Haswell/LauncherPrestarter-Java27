@@ -200,12 +200,16 @@ fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'sta
 pub fn pretend_offer(manifest: crate::download::Manifest, archive: Vec<u8>) {
     let manifest = (manifest.version, manifest.filename, manifest.size, manifest.sha256, archive);
     *tested::OFFER.lock().unwrap() = Some(manifest);
+    REAL_SERVER.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The pretend server cannot be reached.
 #[cfg(test)]
 pub fn pretend_no_offer() {
     *tested::OFFER.lock().unwrap() = None;
+    if in_pretend() {
+        REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The answer of the pretend server, if it has one.
@@ -260,6 +264,7 @@ fn forget_server() {
     }
     *tested::REQUESTS.lock().unwrap() = 0;
     *tested::INTERRUPTED.lock().unwrap() = None;
+    REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Another launcher installed on this computer, in the same scene.
@@ -288,7 +293,10 @@ pub fn pretend_address() -> String {
 /// the download itself do; a scene, and every other test, never reaches a server.
 #[cfg(test)]
 pub fn pretend_real_server() -> bool {
-    in_pretend_or_alone() && REAL_SERVER.load(std::sync::atomic::Ordering::SeqCst)
+    if in_pretend() {
+        return REAL_SERVER.load(std::sync::atomic::Ordering::SeqCst);
+    }
+    in_no_scene() && tested::ALONE.lock().unwrap().is_some() && REAL_SERVER.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(test)]

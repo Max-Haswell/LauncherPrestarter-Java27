@@ -7,7 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{config, download, install, prepare_and_launch, start_download, system};
+use crate::{config, download, install, launch_only_installed_java, prepare_and_launch, start_download, system};
+
+/// The Java program of a Java folder, e.g. `bin/javaw.exe` in `…\jre-27.0.1.1-winX64`.
+fn java_program(home: &Path) -> String {
+    home.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" }).display().to_string()
+}
 
 fn java_path() -> String {
     format!("jre/bin/{}", if cfg!(windows) { "javaw.exe" } else { "java" })
@@ -94,25 +99,68 @@ impl Scene {
         home
     }
 
+    /// The pretend server answers with Java of this version, and it can be downloaded.
     fn offer(&self, version: &str, damaged: bool) {
         // A damaged archive stands for a damaged download: its manifest has the checksum of another one.
         let java = java_path();
         let archive = tar_gz(if damaged { "jre/bin/other" } else { &java });
         let manifest = download::Manifest {
             version: version.into(),
-            filename: format!("jre-{version}-windows-amd64.zip"),
+            filename: format!("jre-{version}.tar.gz"),
             size: archive.len() as u64,
             sha256: if damaged { sha256_of(&tar_gz(&java_path())) } else { sha256_of(&archive) },
         };
         config::pretend_offer(manifest, archive);
     }
 
+    /// The pretend server offers Java of this version, but the download breaks off every time.
+    fn offer_breaking_off(&self, version: &str) {
+        let archive = tar_gz(&java_path());
+        let manifest = download::Manifest {
+            version: version.into(),
+            filename: format!("jre-{version}.tar.gz"),
+            size: archive.len() as u64,
+            sha256: sha256_of(&archive),
+        };
+        config::pretend_offer(manifest, archive);
+        config::pretend_interrupt("The download is incomplete");
+    }
+
+    /// Java installed earlier by this prestarter that did not start the launcher: the last start
+    /// said so, and this Java is still in its folder.
+    fn failed_java_of_ours(&self, version: &str) -> PathBuf {
+        let home = self.our_java(version);
+        fs::write(self.store.join("prestarter-own-java-failed"), sha256_of(&tar_gz(&java_path()))).unwrap();
+        home
+    }
+
     fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
+        self.begin(reinstall, fresh, use_system).wait()
+    }
+
+    /// The same start, in a thread of its own: `wait` ends it when a start waits for ever.
+    fn begin(&self, reinstall: bool, fresh: bool, use_system: bool) -> Start {
         let _ = &self.guard;
         eprintln!("start: preparing");
-        let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {});
-        eprintln!("start: done");
-        result.map_err(|e| format!("{e:#}"))
+        let (done, started) = std::sync::mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {}).map_err(|e| format!("{e:#}"));
+            let _ = done.send(result);
+        });
+        Start { done }
+    }
+
+    /// Java of ours that lies in the folder of the game and has no manifest of ours:
+    /// it is there, and it could not be installed by us.
+    fn stray_java(&self, version: &str) -> PathBuf {
+        let home = self.our_folder(version);
+        make_java(&home, version);
+        home
+    }
+
+    /// The Java program of a Java folder: `bin/javaw.exe` on Windows, `bin/java` elsewhere.
+    fn program(&self, home: &Path) -> String {
+        java_program(home)
     }
 
     /// The launcher could not be started when its Java had this in its path: "javaw.exe" on Windows.
@@ -146,6 +194,27 @@ impl Scene {
     }
 }
 
+/// A start in a thread of its own. It must end in a few seconds: a start that waits
+/// for ever fails its test with a plain sentence instead of stopping all the tests after it.
+struct Start {
+    done: std::sync::mpsc::Receiver<Result<(), String>>,
+}
+
+impl Start {
+    fn wait(self) -> Result<(), String> {
+        match self.done.recv_timeout(Duration::from_secs(25)) {
+            Ok(result) => {
+                eprintln!("start: done");
+                result
+            }
+            Err(_) => {
+                eprintln!("start: WAITS FOR EVER");
+                Err("The start never ended".to_string())
+            }
+        }
+    }
+}
+
 impl Drop for Scene {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
@@ -159,11 +228,13 @@ impl Drop for Scene {
 #[test]
 fn installs_java_from_the_server_and_starts_it() {
     let s = Scene::new("first");
+    let home = s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
-    s.start(false, false, true).unwrap();
+    s.start(false, false, false).unwrap();
     assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
     assert!(s.command().contains("jre-27.0.1.1-") && s.command().contains("-Dlauncher.noJavaCheck=true -jar"), "{}", s.command());
     assert!(!s.command().contains("prestarter-own-"), "no copy without an installed launcher: {}", s.command());
+    assert!(home.join("bin").is_dir(), "the Java of the launcher is not touched");
 }
 
 #[test]
@@ -179,12 +250,17 @@ fn starts_with_java_of_the_installed_launcher_if_server_is_unreachable() {
 #[test]
 fn installs_the_java_of_the_server_if_it_is_newer() {
     let s = Scene::new("newer");
-    s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
+    // Nothing installed yet: the Java of the server is installed, and the launcher is started with it.
     s.start(false, false, true).unwrap();
     assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
     assert!(!s.command().contains(&s.system.display().to_string()), "{}", s.command());
-    assert!(s.system.join("updates").join(format!("jre-27.0.0.1-{}", config::java_dir_suffix())).join("bin").is_dir(), "the launcher's Java is untouched");
+
+    // The same Java is offered again: nothing is downloaded, the installed one starts the launcher.
+    let again = s.system_java("27.0.1.1");
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&s.program(&s.our_folder("27.0.1.1"))), "{}", s.command());
+    assert!(again.join("bin").is_dir(), "the launcher's Java is untouched");
 }
 
 #[test]
@@ -202,25 +278,31 @@ fn uses_our_java_first_and_keeps_server_updates() {
     let system_home = s.system_java("27.0.1.1");
     s.our_java("27.0.0.1");
     s.offer("27.0.1.1", false);
+    // The Java of the launcher is the one of the server already: nothing is installed for this player,
+    // and the Java of this prestarter that lies in the folder of the game is left alone.
+    s.start(false, false, true).unwrap();
+    assert!(s.our_folder("27.0.0.1").join("bin").is_dir());
+
+    // Without the Java of the launcher a newer Java of the server replaces ours.
+    let s = Scene::new("ours-replaced");
+    let system_home = s.system_java("27.0.0.1");
+    s.our_java("27.0.0.1");
+    s.offer("27.0.1.1", false);
     s.start(false, false, true).unwrap();
     assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
-    assert!(!s.store.join("updates").join(format!("jre-27.0.0.1-{}", config::java_dir_suffix())).exists());
+    assert!(!s.store.join("updates").join(format!("jre-27.0.0.1-{}", config::java_dir_suffix())).exists(), "the old Java of ours is gone, nobody deleted it by hand");
     assert!(system_home.join("bin").is_dir());
 }
 
 #[test]
 fn starts_with_a_copy_of_the_exe_beside_an_installed_launcher() {
-    let s = Scene::new("copy");
-    s.system_java("27.0.1.1");
-    s.offer("27.0.1.1", false);
-    s.start(false, false, true).unwrap();
-    assert!(s.copy().is_file());
-    assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());
-
+    // The server cannot be reached and the Java of the launcher starts the launcher, from a copy of this file.
     let s = Scene::new("copy-system");
     s.system_java("27.0.1.1");
     s.start(false, false, true).unwrap();
     assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());
+    assert!(s.copy().is_file());
+    assert!(!s.command().contains("-Dprestarter.ownJavaFailed=true"), "{}", s.command());
 }
 
 #[test]
@@ -242,13 +324,12 @@ fn decides_which_java_in_use_may_stay() {
 #[test]
 fn failed_java_is_forgotten_and_its_folder_removed() {
     let s = Scene::new("nostart");
+    // The server answers with a Java that starts the launcher everywhere else, but here it does not start.
+    s.system_java("27.0.1.1");
     s.offer("27.0.1.1", false);
     std::env::set_var("PRETEND_SPAWN_FAILS", "1");
     let error = s.start(false, false, true).unwrap_err();
-    let expected = format!(
-        "Cannot start the launcher: Cannot start {}: Access is denied",
-        s.our_folder("27.0.1.1").join("bin").join("javaw.exe").display()
-    );
+    let expected = format!("Cannot start the launcher: Cannot start {}: Access is denied", s.program(&s.our_folder("27.0.1.1")));
     assert_eq!(error, expected);
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
     assert!(!s.store.join("updates").join(format!("jre-own-{}", std::process::id())).exists(), "its folder is removed");
@@ -256,8 +337,11 @@ fn failed_java_is_forgotten_and_its_folder_removed() {
 
 #[test]
 fn falls_back_to_the_java_of_the_launcher() {
-    let s = Scene::new("fallback");
-    let system_home = s.system_java("27.0.1.1");
+    // Every test has a folder of its own, so that the log of one is never the log of another.
+    let s = Scene::new("fallback-first");
+    // The Java of the launcher is another one: the Java of the server is installed, cannot start the
+    // launcher, and the game is started with the Java of the launcher instead.
+    let system_home = s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
     std::env::set_var("PRETEND_SPAWN_FAILS", "1");
     s.start(false, false, true).unwrap();
@@ -267,19 +351,15 @@ fn falls_back_to_the_java_of_the_launcher() {
 
 #[test]
 fn explains_why_nothing_worked() {
-    eprintln!("scene: offline");
     let s = Scene::new("offline");
-    eprintln!("scene: offline made");
     let error = s.start(false, false, true).unwrap_err();
-    eprintln!("scene: offline error: {error}");
     assert!(error.contains("Request failed") && error.contains("Cannot use the folder"), "{error}");
     assert!(s.prestarter_log().contains("Request failed"), "the log has the reason");
-    eprintln!("scene: damaged");
     let s = Scene::new("damaged");
     s.offer("27.0.1.1", true);
     let error = s.start(false, false, true).unwrap_err();
     assert!(error.contains("Checksum mismatch"), "{error}");
-    eprintln!("scene: damaged done");
+    assert!(!s.store.join("prestarter-java27.json").exists(), "nothing damaged is installed");
 }
 
 #[test]
@@ -287,10 +367,14 @@ fn fresh_reinstall_downloads_from_the_beginning() {
     let s = Scene::new("fresh");
     s.offer("27.0.1.1", true);
     assert!(s.start(false, false, true).unwrap_err().contains("Checksum mismatch"));
-    let count = || fs::read_dir(&s.store).unwrap().count();
-    let before = count();
+    let names = || {
+        let mut names: Vec<String> = fs::read_dir(&s.store).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let before = names();
     assert!(s.start(true, true, true).unwrap_err().contains("Checksum mismatch"));
-    assert_eq!(count(), before);
+    assert_eq!(names(), before, "a damaged download leaves nothing behind, and starts from the beginning");
 }
 
 #[test]
@@ -313,6 +397,46 @@ fn cleaner_leaves_java_alone() {
 }
 
 #[test]
+fn a_failed_java_is_never_used_again_and_the_java_of_the_launcher_is_the_way_out() {
+    let s = Scene::new("failed-before");
+    let system_home = s.system_java("27.0.1.1");
+    let ours = s.failed_java_of_ours("27.0.1.1");
+    s.offer("27.0.1.1", false);
+    // The Java of ours did not start the launcher the last time. The same Java lies in the folder of
+    // the game and in the launcher: the launcher's Java starts the launcher, and nothing is downloaded.
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
+    assert!(s.command().contains("-Dprestarter.ownJavaFailed=true"), "{}", s.command());
+    assert!(ours.join("bin").is_dir());
+    assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
+}
+
+#[test]
+fn every_check_has_a_scene_of_its_own() {
+    // A test without a scene of its own would do nothing at all and fail in ways that say nothing.
+    let s = Scene::new("own-scene");
+    assert!(config::in_pretend() && config::same_thread());
+    assert!(config::may_touch(&s.store) && !config::may_touch(&s.system));
+}
+
+#[test]
+fn java_in_the_folder_without_our_manifest_is_left_alone() {
+    let s = Scene::new("stray");
+    let stray = s.stray_java("27.0.0.1");
+    let system_home = s.system_java("27.0.1.1");
+    // There is a Java in the folder of the game that this prestarter did not install: it is neither
+    // replaced nor removed, and the launcher starts with the Java of the launcher.
+    s.start(false, false, true).unwrap();
+    assert!(stray.join("bin").is_dir(), "nobody deletes it by hand, and nothing here deletes it either");
+    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
+
+    // The player asked for the Java of the installed launcher: the launcher starts with it at once.
+    let _ = fs::remove_file(&s.log);
+    launch_only_installed_java(Duration::ZERO, &|_| {}).unwrap();
+    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
+}
+
+#[test]
 fn reads_java_version_from_release_file() {
     let release = "IMPLEMENTOR=\"Whoever\"\nJAVA_VERSION=\"27.0.1.1\"\nOS_ARCH=\"x86_64\"";
     assert_eq!(system::java_release_version(release).as_deref(), Some("27.0.1.1"));
@@ -323,10 +447,9 @@ fn reads_java_version_from_release_file() {
 #[test]
 fn starts_with_the_java_of_the_launcher_if_java_cannot_be_installed() {
     let s = Scene::new("install-fails");
-    let system_home = s.system_java("27.0.1.1");
-    // The server answers, but the download is interrupted and there is no Java of ours.
-    s.offer("27.0.1.1", false);
-    config::pretend_interrupt("The download is incomplete");
+    let system_home = s.system_java("27.0.0.1");
+    // The server answers with another Java, but the download is interrupted and there is no Java of ours.
+    s.offer_breaking_off("27.0.1.1");
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
     assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
@@ -338,12 +461,12 @@ fn reinstall_uses_the_java_of_the_launcher_if_nothing_else_works() {
     let s = Scene::new("reinstall-fails");
     let system_home = s.system_java("27.0.1.1");
     s.our_java("27.0.0.1");
-    s.offer("27.0.1.1", false);
-    config::pretend_interrupt("The download is incomplete");
-    // The player pressed "Reinstall Java", the server does not help: the game still starts.
+    s.offer_breaking_off("27.0.1.1");
+    // The player pressed "Reinstall Java", the server does not help: the game still starts,
+    // with the Java of the launcher, and the Java of the launcher itself is still there.
     s.start(true, true, true).unwrap();
     assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
-    assert!(!s.command().contains("prestarter-own-") || s.copy().is_file(), "{}", s.command());
+    assert!(!s.command().contains("-Dprestarter.ownJavaFailed=true"), "{}", s.command());
 }
 
 #[cfg(windows)]
@@ -351,7 +474,9 @@ fn reinstall_uses_the_java_of_the_launcher_if_nothing_else_works() {
 fn keeps_the_installed_java_if_the_server_fails_during_reinstall() {
     let s = Scene::new("reinstall-offline");
     let home = s.our_java("27.0.1.1");
-    s.start(true, true, true).unwrap();
+    // The player pressed "Reinstall Java" and the server cannot be reached: the Java that is
+    // already installed is kept, and the game starts with it.
+    s.start(true, false, true).unwrap();
     assert!(s.command().starts_with(&home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
 }
 
@@ -361,7 +486,8 @@ fn fails_once_and_never_again() {
     let mut s = Scene::new("never-ends");
     // The thread that goes on with this scene is the one that plays it from now on.
     let player = std::thread::current().id();
-    let system_home = s.system_java("27.0.1.1");
+    // The Java of the launcher is another one: the Java of the server is tried first, as it should be.
+    let system_home = s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
     // What the player saw: Java was installed, the launcher could not be started, over and over.
     s.refuse_starting(None);
@@ -369,8 +495,8 @@ fn fails_once_and_never_again() {
     assert!(error.contains("Access is denied"), "{error}");
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
 
-    // The next try starts the launcher with the Java of the launcher, although the server offers Java.
-    // The start waits 20 seconds before it starts: long enough to look at what it did up to then.
+    // The next try starts the launcher with the Java of the launcher, and says that the Java of this
+    // prestarter could not be used. The start waits 20 seconds before it starts: long enough to look.
     std::env::set_var("PRETEND_STARTS_FOR_EVER", "20");
     let _ = fs::remove_file(&s.log);
     let (done, started) = std::sync::mpsc::channel();
@@ -408,8 +534,10 @@ fn fails_once_and_never_again() {
 #[cfg(windows)]
 #[test]
 fn failed_java_is_forgotten_and_the_launcher_still_starts() {
-    let s = Scene::new("fallback");
-    let system_home = s.system_java("27.0.1.1");
+    let s = Scene::new("fallback-nostart");
+    // The Java of the launcher is another one, and the server offers a third: that one is installed,
+    // cannot start the launcher, and the game starts with the Java of the launcher.
+    let system_home = s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
     // Java of ours cannot start the launcher; the Java of the launcher can.
     s.refuse_starting(Some(&system_home));

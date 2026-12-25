@@ -314,7 +314,7 @@ fn launch_with_system_java(
         }
     }
     // If the Java of the launcher does not start the launcher either, the Java of this prestarter
-    // is downloaded once more: the launcher itself installs its Java with it, or with its own.
+    // is started with it once more: the launcher itself installs a working Java with it.
     let Some(java) = install::installed(store).or_else(|| install::remembered(store)) else {
         return Err(anyhow::anyhow!(NOT_STARTED));
     };
