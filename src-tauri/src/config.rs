@@ -51,7 +51,6 @@ pub fn same_thread() -> bool {
     *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
 }
 
-/// Another launcher installed on this computer, in the same scene.
 /// The thread that plays the scene: only it sees the pretend folders. A start in another
 /// thread ends where it would have to go on, so that it can never wait for ever in a test.
 #[cfg(test)]
