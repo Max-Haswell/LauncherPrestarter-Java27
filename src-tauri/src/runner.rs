@@ -46,6 +46,10 @@ pub fn check_launcher_attached() -> Result<()> {
 /// The launcher keeps running the Java it was started with, so on Windows that Java gets a copy
 /// of its `bin` folder: otherwise the Java here could never be replaced.
 pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Option<Child>> {
+    spawn_launcher_inner(java_dir, system, log).map(Some)
+}
+
+fn spawn_launcher_inner(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Child> {
     // In the checks the Java is only a folder name: nothing is started with it.
     #[cfg(test)]
     {
@@ -61,7 +65,7 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
                 let _ = fs::remove_file(copy);
             }
         })?;
-        return Ok(None);
+        unreachable!("in the checks the launcher is never started for real")
     }
     #[allow(unreachable_code)]
     let (java_exe, folder) = launcher_java(java_dir, system)?;
@@ -89,8 +93,7 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
             if let Some(copy) = &copy {
                 let _ = fs::remove_file(copy);
             }
-        })?;
-    Ok(started)
+        })
 }
 
 /// The Java to start the launcher with: its own, the one of the installed launcher, or a copy.

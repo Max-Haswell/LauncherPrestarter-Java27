@@ -33,6 +33,11 @@ const NOT_STARTED: &str = "Cannot start the launcher";
 fn start_download(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, use_system: Option<bool>) -> Result<(), String> {
     #[cfg(not(test))]
     let use_system = use_system.unwrap_or(true);
+    #[cfg(test)]
+    let use_system = {
+        let _ = use_system;
+        true
+    };
     if BUSY.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -70,7 +75,9 @@ enum Step {
 /// Update Java if needed and start the launcher, not earlier than `min_time` from now.
 /// `reinstall` downloads Java again even if the installed one looks fine.
 /// `fresh` starts that download from the beginning.
-/// `use_system` is kept for the window of older versions, which still passes it.
+/// `use_system` is kept for the window of older versions, which still passes it: the Java of an
+/// installed launcher is always the last way out.
+/// `min_time` is how long the window stays; the checks do not wait for it.
 fn prepare_and_launch(
     reinstall: bool,
     fresh: bool,
@@ -95,6 +102,7 @@ fn update_and_spawn(
     fresh: bool,
     #[allow(unused_variables)] use_system: bool,
     min_time: Duration,
+    #[allow(unused_variables)]
     report: &dyn Fn(Step),
 ) -> Result<()> {
     let started = Instant::now();
