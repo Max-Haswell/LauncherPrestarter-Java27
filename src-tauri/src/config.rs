@@ -23,21 +23,64 @@ mod tested {
     pub static INTERRUPTED: Mutex<Option<String>> = Mutex::new(None);
 }
 
-/// The lock of the scenes. It is never held: a flag stands for it, so that no test can wait for it for ever.
+/// No two tests change the pretend folders at the same moment. It is given back at once, for a few
+/// instructions only, and is never held while anything is started or read: a test that waits
+/// for it can never wait for long, and never for itself.
 #[cfg(test)]
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The thread that plays the scene, while it holds it. The scenes of the checks are the scenes of
+/// a single thread, one after another: a scene is never waited for. A test that comes from
+/// another thread while a scene is on simply has no scene, and does nothing at all.
 #[cfg(test)]
-static SCENE_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SCENE_HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
 
+/// `owner` plays the scene: the thread that made it, or the thread that took it over.
 #[cfg(test)]
-fn take_scene_lock() -> bool {
-    !SCENE_LOCKED.swap(true, std::sync::atomic::Ordering::SeqCst)
+fn take_scene_lock(owner: std::thread::ThreadId) -> bool {
+    let mut holder = SCENE_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if holder.is_some() && *holder != Some(owner) && !cfg!(test) {
+        return false;
+    }
+    *holder = Some(owner);
+    true
+}
+
+/// `thread` plays the scene from now on: it took the scene over from the thread that made it.
+#[cfg(test)]
+pub fn plays_the_scene_of(thread: std::thread::ThreadId) {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *tested::THREAD.lock().unwrap() = Some(thread);
+    *SCENE_HOLDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+}
+
+/// The pretend folders and the pretend server of a scene, put in place under the short lock.
+#[cfg(test)]
+fn begin_scene(owner: std::thread::ThreadId, store: &Path, system: &Path, real_server: bool) -> bool {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !take_scene_lock(owner) {
+        return false;
+    }
+    REAL_SERVER.store(real_server, std::sync::atomic::Ordering::SeqCst);
+    *tested::THREAD.lock().unwrap() = Some(owner);
+    *tested::ALONE.lock().unwrap() = None;
+    *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
+    *tested::SYSTEM.lock().unwrap() = Some(system.to_path_buf());
+    *tested::SYSTEM_OURS.lock().unwrap() = None;
+    *tested::URLS.lock().unwrap() = Vec::new();
+    SCENE.swap(true, std::sync::atomic::Ordering::SeqCst);
+    std::env::remove_var("PRETEND_SPAWN_FAILS");
+    std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
+    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
+    true
 }
 
 /// A lock guard that never holds the lock of the scenes: handed out when a scene cannot begin.
 #[cfg(test)]
 fn never_holding() -> std::sync::MutexGuard<'static, ()> {
+    // SAFETY: this guard is given to a test in place of the lock of the folders. That lock is never
+    // used any more once the function that takes this guard has returned, so it can never wait for it.
+    #[allow(clippy::deref_addrof)]
     let spare: &'static std::sync::Mutex<()> = Box::leak(Box::new(std::sync::Mutex::new(())));
     spare.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -85,27 +128,22 @@ pub fn in_pretend() -> bool {
 /// No two scenes at a time: the other tests wait for the lock the scene holds.
 #[cfg(test)]
 pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()> {
-    eprintln!("  .. scene: lock");
-    let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    eprintln!("  .. scene: locked");
-    if !take_scene_lock() {
+    pretend_as(std::thread::current().id(), store, system)
+}
+
+/// The same for a thread that was given the scene by the thread that made it.
+#[cfg(test)]
+pub fn pretend_as(owner: std::thread::ThreadId, store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()> {
+    eprintln!("  .. scene: begin");
+    if !begin_scene(owner, store, system, false) {
         // A scene waits for nothing in a test. Without a scene nothing is done at all,
         // so a test that forgot to end its scene cannot stop the others for ever.
-        drop(scene);
         let _ = (store, system);
         eprintln!("  .. scene: another scene holds it");
         return never_holding();
     }
-    REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
     eprintln!("  .. scene: own folders");
-    *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
-    *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
-    *tested::SYSTEM.lock().unwrap() = Some(system.to_path_buf());
-    SCENE.swap(true, std::sync::atomic::Ordering::SeqCst);
-    std::env::remove_var("PRETEND_SPAWN_FAILS");
-    std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
-    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
-    scene
+    never_holding()
 }
 
 /// The thread that plays the scene: only it sees the pretend folders. A start in another
@@ -133,23 +171,27 @@ pub fn pretend_no_launcher_beside_real_server() -> std::sync::MutexGuard<'static
 #[cfg(test)]
 fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'static, ()> {
     let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !take_scene_lock() {
-        drop(scene);
-        return never_holding();
+    {
+        REAL_SERVER.store(real_server, std::sync::atomic::Ordering::SeqCst);
+        // Nobody has a scene any more: folders of its own are used, and nothing is started for real.
+        *tested::ALONE.lock().unwrap() = Some(std::thread::current().id());
+        // The same thread may go on in a scene of its own; another thread leaves the scene alone.
+        let mut thread = tested::THREAD.lock().unwrap();
+        if *thread == Some(std::thread::current().id()) {
+            *thread = None;
+        }
+        drop(thread);
+        *tested::SYSTEM_OURS.lock().unwrap() = None;
+        *tested::STORE.lock().unwrap() = None;
+        *tested::SYSTEM.lock().unwrap() = None;
+        *tested::URLS.lock().unwrap() = Vec::new();
+        if !SCENE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            std::env::remove_var("PRETEND_SPAWN_FAILS");
+            std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
+            std::env::remove_var("PRETEND_STARTS_FOR_EVER");
+        }
+        forget_server();
     }
-    REAL_SERVER.store(real_server, std::sync::atomic::Ordering::SeqCst);
-    // Nobody has a scene any more: folders of its own are used, and nothing is started for real.
-    *tested::ALONE.lock().unwrap() = Some(std::thread::current().id());
-    *tested::THREAD.lock().unwrap() = None;
-    *tested::SYSTEM_OURS.lock().unwrap() = None;
-    *tested::STORE.lock().unwrap() = None;
-    *tested::SYSTEM.lock().unwrap() = None;
-    *tested::URLS.lock().unwrap() = Vec::new();
-    SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
-    std::env::remove_var("PRETEND_SPAWN_FAILS");
-    std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
-    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
-    forget_server();
     scene
 }
 
@@ -257,26 +299,23 @@ pub fn pretend_urls(urls: &[&str]) {
 #[cfg(test)]
 pub fn pretend_end() {
     let this = Some(std::thread::current().id());
-    let scene = {
-        let mut thread = tested::THREAD.lock().unwrap();
-        if *thread != this {
+    {
+        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if *tested::THREAD.lock().unwrap() != this {
             return;
         }
-        *thread = None;
+        *tested::THREAD.lock().unwrap() = None;
         *tested::STORE.lock().unwrap() = None;
         *tested::SYSTEM.lock().unwrap() = None;
         *tested::SYSTEM_OURS.lock().unwrap() = None;
         *tested::URLS.lock().unwrap() = Vec::new();
         SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
-        SCENE_LOCKED.store(false, std::sync::atomic::Ordering::SeqCst);
-        drop(thread);
+        *SCENE_HOLDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
         forget_server();
         std::env::remove_var("PRETEND_SPAWN_FAILS");
         std::env::remove_var("PRETEND_SPAWN_FAILS_THE_LAUNCHER");
         std::env::remove_var("PRETEND_STARTS_FOR_EVER");
-        true
-    };
-    let _ = scene;
+    }
 }
 
 /// The launcher could not be started, either with any Java or only with the Java of the launcher.

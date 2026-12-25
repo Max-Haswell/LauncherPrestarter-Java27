@@ -46,7 +46,8 @@ fn make_java(dir: &Path, version: &str) {
 
 impl Scene {
     fn new(name: &str) -> Scene {
-        // Never the real folder of this computer, whatever the temporary folder of this computer is.
+        // Never the real folder of this computer, whatever the temporary folder of this computer is,
+        // and never a folder that is not there: every folder of a scene is made here and by it alone.
         let real = config::real_store_dir().unwrap_or_default();
         let base = if std::env::temp_dir() == real {
             real.join("checks")
@@ -54,6 +55,10 @@ impl Scene {
             std::env::temp_dir()
         };
         let root = base.join(format!("prestarter-check-{name}-{}", std::process::id()));
+        eprintln!("  .. scene folder: {}", root.display());
+        if fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_some()) {
+            eprintln!("  .. the folder of the scene was there before");
+        }
         let _ = fs::remove_dir_all(&root);
         let (store, system) = (root.join("store"), root.join("system"));
         fs::create_dir_all(&store).unwrap();
@@ -354,6 +359,8 @@ fn keeps_the_installed_java_if_the_server_fails_during_reinstall() {
 #[test]
 fn fails_once_and_never_again() {
     let mut s = Scene::new("never-ends");
+    // The thread that goes on with this scene is the one that plays it from now on.
+    let player = std::thread::current().id();
     let system_home = s.system_java("27.0.1.1");
     s.offer("27.0.1.1", false);
     // What the player saw: Java was installed, the launcher could not be started, over and over.
@@ -368,6 +375,8 @@ fn fails_once_and_never_again() {
     let _ = fs::remove_file(&s.log);
     let (done, started) = std::sync::mpsc::channel();
     let never_ending = std::thread::spawn(move || {
+        // The scene of this test is played here from now on: only this thread pretends.
+        config::plays_the_scene_of(std::thread::current().id());
         let result = prepare_and_launch(false, false, true, Duration::ZERO, &|_| {});
         let _ = done.send(());
         result
@@ -387,6 +396,7 @@ fn fails_once_and_never_again() {
     // This scene gives its turn away while the other start still runs: that one does not need it yet.
     config::pretend_end();
     drop(s.guard.take());
+    s.guard = Some(config::pretend_as(player, &s.store, &s.system));
     let t = Scene::new("after");
     config::refuse_starting(Some(&system_home));
     let result = never_ending.join().unwrap();

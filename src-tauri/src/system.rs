@@ -317,9 +317,20 @@ fn format_utc(seconds: u64) -> String {
 /// Used when there is no window to show the error in.
 #[cfg(windows)]
 pub fn message_box(text: &str) {
+    // Never a real window in the checks: only a test of a scene records what would be shown.
     #[cfg(test)]
-    if crate::config::in_pretend_or_alone() {
-        BOXES.lock().unwrap().push(text.to_string());
+    {
+        #[allow(unreachable_code)]
+        if cfg!(test) {
+            if crate::config::in_pretend() {
+                BOXES.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string());
+            } else {
+                eprintln!("{text}");
+            }
+            return;
+        }
+    }
+    if !cfg!(windows) {
         return;
     }
     #[link(name = "user32")]
@@ -337,8 +348,8 @@ pub fn message_box(text: &str) {
 #[cfg(not(windows))]
 pub fn message_box(text: &str) {
     #[cfg(test)]
-    if crate::config::in_pretend_or_alone() {
-        BOXES.lock().unwrap().push(text.to_string());
+    if crate::config::in_pretend() {
+        BOXES.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string());
         return;
     }
     #[allow(unreachable_code)]

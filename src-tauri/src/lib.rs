@@ -148,9 +148,13 @@ fn one_at_a_time() -> Option<std::sync::MutexGuard<'static, ()>> {
 /// Prints where the start is in the checks: a test that does not end shows its last line.
 fn trace(line: &str) {
     #[cfg(test)]
-    eprintln!("  .. {line}");
-    #[cfg(not(test))]
-    let _ = line;
+    if std::env::var_os("PRESTARTER_TRACE").is_some() {
+        eprintln!("  .. {line}");
+    }
+    #[allow(unreachable_code)]
+    if !cfg!(test) {
+        let _ = line;
+    }
 }
 
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
