@@ -1,13 +1,13 @@
 {
   "name": "prestarter",
-  "version": "10.0.0",
+  "version": "12.0.0",
   "description": "",
   "type": "module",
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "check:types": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "check:types": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && node scripts/check-errors.mjs",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri"
   },

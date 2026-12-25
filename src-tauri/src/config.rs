@@ -37,6 +37,13 @@ pub fn store_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(r"C:\Games\Haswell.Test"))
 }
 
+/// Windows system folder, where the `javaw.exe` of an installed launcher normally is.
+#[cfg(windows)]
+pub fn system_dir() -> PathBuf {
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(system).join("System32")
+}
+
 #[cfg(not(windows))]
 pub fn store_dir() -> Result<PathBuf> {
     let data = dirs_next::data_dir().ok_or_else(|| anyhow!("Cannot find AppData directory"))?;

@@ -20,21 +20,47 @@ export function saveLanguage(language: Language) {
     localStorage.setItem(STORAGE_KEY, language);
 }
 
-function errorKind(message: string) {
-    if (message.includes("Cannot replace the old Java")) return "busy";
-    if (message.includes("disk space")) return "space";
-    if (message.includes("signature")) return "untrusted";
-    if (message.includes("No launcher inside")) return "empty";
-    if (message.includes("404 Not Found")) return "missing";
-    if (message.includes("Checksum")) return "damaged";
-    if (message.includes("incomplete")) return "interrupted";
-    if (message.includes("Request failed")) return "offline";
-    return "other";
+/** Technical messages of the prestarter in the language of the window. */
+export function localize(message: string, language: Language) {
+    if (language !== "ru") return message;
+    return message.replace(": Access is denied.", ": Отказано в доступе.").replace("Access is denied. (os error 5)", "Отказано в доступе. (os error 5)");
+}
+
+const kinds = [
+    ["Cannot replace the old Java", "busy"],
+    ["Cannot move Java into place", "busy"],
+    ["Cannot unpack", "locked"],
+    ["Cannot start the launcher", "nostart"],
+    ["Cannot start", "locked"],
+    ["Cannot use the folder", "access"],
+    ["disk space", "space"],
+    ["signature", "untrusted"],
+    ["No launcher inside", "empty"],
+    ["404 Not Found", "missing"],
+    ["Checksum", "damaged"],
+    ["incomplete", "interrupted"],
+    ["Request failed", "offline"],
+] as const;
+
+export type ErrorKind = (typeof kinds)[number][1] | "other";
+
+/** The Java of an installed launcher can still start it. */
+export function canUseInstalled(message: string) {
+    return ["locked", "nostart", "damaged", "busy", "interrupted", "offline", "missing", "untrusted"].includes(errorKind(message));
+}
+
+export function errorKind(message: string): ErrorKind {
+    return kinds.find(([text]) => message.includes(text))?.[1] ?? "other";
 }
 
 /** Downloading Java again can only help with problems of Java itself. */
 export function canReinstall(message: string) {
-    return ["damaged", "other"].includes(errorKind(message));
+    return ["damaged", "locked", "nostart", "other"].includes(errorKind(message));
+}
+
+/** An unfinished download may be the reason of the error: offer to start it from the beginning. */
+export function canStartOver(message: string) {
+    return ["damaged", "locked", "nostart", "other"].includes(errorKind(message));
 }
 
 /** Plain explanations for the player; the technical text is shown below them. */
@@ -48,7 +74,10 @@ const errors = {
         interrupted: "Связь оборвалась. Проверьте интернет и повторите: загрузка продолжится.",
         space: "Не хватает места на диске. Освободите немного и повторите.",
         untrusted: "Файлы Java на сервере не прошли проверку. Сообщите администрации.",
-        other: "Не удалось подготовить Java.",
+        nostart: "Лаунчер не запустился. Попробуйте ещё раз или переустановите Java.",
+        locked: "Не удалось записать файлы Java. Закройте игру, затем нажмите «Переустановить Java». Если не поможет, отключите антивирус.",
+        access: "Нет доступа к папке C:\\Games\\Haswell.Test. Запустите лаунчер от имени администратора.",
+        other: "Не удалось подготовить Java. Если не поможет, пришлите ошибку администрации.",
     },
     en: {
         missing: "The Java files are not on the server yet.",
@@ -59,7 +88,10 @@ const errors = {
         interrupted: "The connection was lost. Retry to continue the download.",
         space: "Not enough disk space. Free up some and try again.",
         untrusted: "The Java files on the server failed the check. Tell the administration.",
-        other: "Could not prepare Java.",
+        nostart: "The launcher did not start. Try again or reinstall Java.",
+        locked: "Could not write the Java files. Close the game, then press “Reinstall Java”. If that does not help, turn the antivirus off.",
+        access: "No access to the folder C:\\Games\\Haswell.Test. Run the launcher as administrator.",
+        other: "Could not prepare Java. If retrying does not help, send this error to the administration.",
     },
 };
 
@@ -74,6 +106,7 @@ export const texts = {
         explain: (message: string) => errors.ru[errorKind(message)],
         retry: "Повторить",
         reinstall: "Переустановить Java",
+        installedJava: "Запустить с установленной Java",
         openLogs: "Папка с логами",
         copy: "Скопировать ошибку",
         copied: "Скопировано",
@@ -95,6 +128,7 @@ export const texts = {
         explain: (message: string) => errors.en[errorKind(message)],
         retry: "Retry",
         reinstall: "Reinstall Java",
+        installedJava: "Start with installed Java",
         openLogs: "Log folder",
         copy: "Copy error",
         copied: "Copied",

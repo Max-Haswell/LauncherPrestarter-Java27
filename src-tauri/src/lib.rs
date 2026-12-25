@@ -16,7 +16,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     config::{java_urls, platform, store_dir, PUBLIC_KEY},
     download::fetch_manifest,
-    runner::{check_launcher_attached, spawn_launcher, LOG_FILE},
+    runner::{check_launcher_attached, remove_java_copies, spawn_launcher, LOG_FILE},
 };
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -24,8 +24,14 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// The window stays at least this long so that the player can switch the language.
 const MIN_WINDOW_TIME: Duration = Duration::from_secs(3);
 
+/// How many times in a row Java could not be installed: the launcher's own Java is then the way out.
+static FAILURES: AtomicU32 = AtomicU32::new(0);
+/// The message when no Java could start the launcher.
+const NOT_STARTED: &str = "Cannot start the launcher";
+
 #[tauri::command]
-fn start_download(app_handle: tauri::AppHandle, reinstall: bool) -> Result<(), String> {
+fn start_download(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, use_system: Option<bool>) -> Result<(), String> {
+    let use_system = use_system.unwrap_or(true);
     if BUSY.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -41,12 +47,30 @@ fn start_download(app_handle: tauri::AppHandle, reinstall: bool) -> Result<(), S
                 Step::Running => app_handle.emit("running", ()),
             };
         };
-        match prepare_and_launch(reinstall, MIN_WINDOW_TIME, &report) {
+        match prepare_and_launch(reinstall, fresh, use_system, MIN_WINDOW_TIME, &report) {
             // Exit at once: a launcher update cannot overwrite this file while it is running.
+            // The launcher itself runs from a copy of this file.
             Ok(()) => std::process::exit(0),
             Err(e) => {
+                let error = format!("{e:#}");
+                // A game of this computer with its own Java can still be played.
+                let fallback = !reinstall && !use_system && FAILURES.fetch_add(1, Ordering::SeqCst) >= 1;
+                if fallback && error != NOT_STARTED {
+                    let report = |step| {
+                        if matches!(step, Step::Running) {
+                            let _ = app_handle.emit("running", ());
+                        }
+                    };
+                    match prepare_and_launch(false, false, true, Duration::ZERO, &report) {
+                        Ok(()) => std::process::exit(0),
+                        Err(other) => system::log(&store_dir().unwrap_or_default(), &format!("{other:#}")),
+                    }
+                }
+                if error == NOT_STARTED {
+                    FAILURES.store(0, Ordering::SeqCst);
+                }
                 BUSY.store(false, Ordering::SeqCst);
-                let _ = app_handle.emit("error", format!("{e:#}"));
+                let _ = app_handle.emit("error", error);
             }
         }
     });
@@ -61,11 +85,21 @@ enum Step {
 
 /// Update Java if needed and start the launcher, not earlier than `min_time` from now.
 /// `reinstall` downloads Java again even if the installed one looks fine.
-fn prepare_and_launch(reinstall: bool, min_time: Duration, report: &dyn Fn(Step)) -> Result<()> {
+/// `fresh` starts that download from the beginning.
+/// `use_system` false ignores the Java of an installed launcher.
+fn prepare_and_launch(
+    reinstall: bool,
+    fresh: bool,
+    use_system: bool,
+    min_time: Duration,
+    report: &dyn Fn(Step),
+) -> Result<()> {
     let store = store_dir()?;
-    let result = update_and_spawn(&store, reinstall, min_time, report);
+    let result = update_and_spawn(&store, reinstall, fresh, use_system, min_time, report);
     if let Err(e) = &result {
+        // The folder may not exist yet, or cannot be used: say so.
         system::log(&store, &format!("{e:#}"));
+        return Err(e.context(format!("Cannot use the folder {}", store.display())));
     }
     result
 }
@@ -73,12 +107,27 @@ fn prepare_and_launch(reinstall: bool, min_time: Duration, report: &dyn Fn(Step)
 fn update_and_spawn(
     store: &Path,
     reinstall: bool,
+    fresh: bool,
+    use_system: bool,
     min_time: Duration,
     report: &dyn Fn(Step),
 ) -> Result<()> {
     let started = Instant::now();
+    check_launcher_attached()?;
     install::remove_temp_folders(store);
+    remove_java_copies(store);
     let current = install::installed(store);
+
+    // The launcher started by its own installed Java needs nothing else. Java installed here
+    // comes first: a newer Java of the server must reach those players too.
+    let system = system::find_launcher_java(store).filter(|_| use_system && !reinstall);
+    if let (None, Some(system)) = (&current, &system) {
+        report(Step::Running);
+        std::thread::sleep(min_time.saturating_sub(started.elapsed()));
+        system::log(store, &format!("Starting with the Java in {}", system.java_home.display()));
+        return spawn_launcher(&system.java_home, Some(system), &store.join(LOG_FILE)).map(|_| ());
+    }
+
     let mut urls = java_urls();
 
     // With Java already installed a slow server must not delay the start for long.
@@ -94,6 +143,7 @@ fn update_and_spawn(
                 store,
                 &urls,
                 &manifest,
+                !fresh,
                 &mut throttled(|downloaded, total| report(Step::Download(downloaded, total))),
                 &mut throttled(|processed, total| report(Step::Extract(processed, total))),
             ),
@@ -111,12 +161,25 @@ fn update_and_spawn(
     };
 
     report(Step::Running);
-    check_launcher_attached()?;
     std::thread::sleep(min_time.saturating_sub(started.elapsed()));
     let log = store.join(LOG_FILE);
-    // Java that cannot even be started is downloaded again next time.
-    spawn_launcher(&java.java_home, &log).inspect_err(|_| install::invalidate(store))?;
-    Ok(())
+    // Java that cannot even be started is downloaded again next time. The Java of an installed
+    // launcher is tried if the installed one fails, but not again if that failed already.
+    let last_system = current.is_some() && FAILURES.load(Ordering::SeqCst) >= 1;
+    let system = system::find_launcher_java(store).filter(|_| use_system && !reinstall && !last_system);
+    match spawn_launcher(&java.java_home, system.as_ref(), &log) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            install::invalidate(store);
+            if let Some(system) = &system {
+                system::log(store, &format!("{e:#}. Trying the Java in {}", system.java_home.display()));
+                return spawn_launcher(&system.java_home, Some(system), &log)
+                    .map(|_| ())
+                    .map_err(|e| e.context(NOT_STARTED));
+            }
+            Err(e.context(NOT_STARTED))
+        }
+    }
 }
 
 /// Limit the number of UI events, but always deliver the final one.
@@ -189,7 +252,7 @@ pub fn run() {
 
     // The window needs WebView2 on Windows. Without it the launcher still has to start.
     if tauri::webview_version().is_err() {
-        if let Err(e) = prepare_and_launch(false, Duration::ZERO, &|_| {}) {
+        if let Err(e) = prepare_and_launch(false, false, true, Duration::ZERO, &|_| {}) {
             system::message_box(&format!(
                 "Не удалось запустить лаунчер / Could not start the launcher\n\n{e:#}"
             ));

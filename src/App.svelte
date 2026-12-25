@@ -8,7 +8,19 @@
     import { version } from "../package.json";
     import logo from "$lib/assets/images/logo.png";
     import ProgressBar from "$lib/components/ui/ProgressBar.svelte";
-    import { canReinstall, fromSharedLanguage, initialLanguage, languages, saveLanguage, texts, type Language, type Stage } from "$lib/i18n";
+    import {
+        canReinstall,
+        canStartOver,
+        canUseInstalled,
+        fromSharedLanguage,
+        initialLanguage,
+        languages,
+        localize,
+        saveLanguage,
+        texts,
+        type Language,
+        type Stage,
+    } from "$lib/i18n";
 
     let language = $state<Language>(initialLanguage());
     const t = $derived(texts[language]);
@@ -64,7 +76,7 @@
         copied = true;
     }
 
-    async function startDownload(reinstall = false) {
+    async function startDownload(reinstall = false, fresh = false, useSystem = true) {
         copied = false;
         stage = "check";
         percent = null;
@@ -73,7 +85,7 @@
         speed = 0;
         sample = { time: performance.now(), bytes: 0 };
         try {
-            await invoke("start_download", { reinstall });
+            await invoke("start_download", { reinstall, fresh, useSystem });
         } catch (e) {
             error = String(e);
         }
@@ -135,12 +147,15 @@
         {#if error}
             <div class="error" role="alert">
                 <strong>{t.explain(error)}</strong>
-                <small>{shorten(error)}</small>
+                <small>{localize(shorten(error), language)}</small>
             </div>
             <div class="actions">
-                <button class="mc-button" onclick={() => startDownload()}>{t.retry}</button>
+                <button class="mc-button" onclick={() => startDownload(false, false, false)}>{t.retry}</button>
                 {#if canReinstall(error)}
-                    <button class="mc-button" onclick={() => startDownload(true)}>{t.reinstall}</button>
+                    <button class="mc-button" onclick={() => startDownload(true, canStartOver(error), false)}>{t.reinstall}</button>
+                {/if}
+                {#if canUseInstalled(error)}
+                    <button class="mc-button" onclick={() => startDownload(false, false, true)}>{t.installedJava}</button>
                 {/if}
                 <button class="mc-button" onclick={() => invoke("open_logs")}>{t.openLogs}</button>
                 <button class="mc-button" onclick={copyError}>{copied ? t.copied : t.copy}</button>
@@ -224,14 +239,17 @@
     }
 
     img {
-        width: 92px;
-        height: 92px;
+        width: clamp(72px, 19vw, 92px);
+        height: clamp(72px, 19vw, 92px);
+        flex-shrink: 0;
         image-rendering: auto;
         filter: drop-shadow(5px 5px 0 rgb(0 0 0 / 55%));
     }
 
     h1 {
-        font-size: 42px;
+        /* Smaller in a narrow window, never under the buttons in the corner */
+        font-size: clamp(30px, 8.2vw, 42px);
+        white-space: nowrap;
         line-height: 1;
         letter-spacing: 0;
         text-shadow: 3px 3px 0 #000;
@@ -245,17 +263,17 @@
         text-shadow: 1px 1px 0 #000;
     }
 
-    /* Grows with the error text, so that it never needs scrolling */
+
     section {
         flex-shrink: 0;
         min-height: 108px;
-        padding: 12px 20px 14px;
+        padding: 12px 16px 5px;
         border-top: 3px solid #000;
         background: rgb(0 0 0 / 55%);
         display: flex;
         flex-direction: column;
         justify-content: center;
-        gap: 10px;
+        gap: 8px;
     }
 
     .status {
@@ -290,16 +308,23 @@
     .error small {
         color: #cfcfcf;
         font-size: 11px;
+        /* Long paths must never push the buttons out of the window */
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 3;
+        line-clamp: 3;
+        overflow: hidden;
     }
 
     .actions {
         display: flex;
+        flex-wrap: wrap;
         justify-content: center;
-        gap: 8px;
+        gap: 4px 5px;
     }
 
     .actions button {
-        padding: 4px 8px;
+        padding: 2px 7px;
         font-size: 12px;
     }
 

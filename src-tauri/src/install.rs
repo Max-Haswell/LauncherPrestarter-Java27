@@ -15,7 +15,12 @@ use tar::Archive;
 use zip::read::ZipArchive;
 
 const CURRENT_FILE: &str = "prestarter-java27.json";
+/// Windows does not remove folders of an older version while its `javaw.exe` is still running.
+const REPLACED_PREFIX: &str = "prestarter-replaced-";
 const TEMP_PREFIX: &str = "prestarter-tmp-";
+/// Marked so that the window can tell them to the player.
+const BUSY_REPLACE: &str = "Cannot replace the old Java. Close the launcher and the game, then retry";
+const BUSY_MOVE: &str = "Cannot move Java into place. Close the launcher and the game, then retry";
 /// Kept between runs so that an interrupted download can be continued.
 const PARTIAL_PREFIX: &str = "prestarter-download-";
 
@@ -54,16 +59,22 @@ pub fn invalidate(store: &Path) {
 }
 
 /// Download, verify and unpack Java. The previous installation is only replaced on success.
+/// `allow_pending` false forgets an unfinished download instead of continuing it.
 pub fn install(
     store: &Path,
     base_urls: &[&str],
     manifest: &Manifest,
+    allow_pending: bool,
     on_download: &mut Progress,
     on_extract: &mut Progress,
 ) -> Result<Installed> {
     fs::create_dir_all(store)?;
+    let archive = partial_file(store, manifest);
+    if !allow_pending {
+        let _ = fs::remove_file(&archive);
+    }
     // The archive and about three times as much for the unpacked files.
-    let downloaded = fs::metadata(partial_file(store, manifest)).map_or(0, |m| m.len());
+    let downloaded = fs::metadata(&archive).map_or(0, |m| m.len());
     let needed = manifest.size.saturating_mul(4).saturating_sub(downloaded);
     check_free_space(free_space(store), needed)?;
     let temp = store.join(format!("{TEMP_PREFIX}{}", std::process::id()));
@@ -73,7 +84,7 @@ pub fn install(
     let result = install_from(store, &temp, base_urls, manifest, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
     if result.is_ok() {
-        let _ = fs::remove_file(partial_file(store, manifest));
+        let _ = fs::remove_file(&archive);
         cleanup(store);
     }
     result
@@ -105,21 +116,26 @@ fn install_from(
 
     let target = java_dir(store, manifest);
     fs::create_dir_all(store.join("updates"))?;
-    let replaced = temp.join("replaced");
+    let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
+    remove_if_exists(&replaced)?;
     if target.exists() {
-        // Fails on Windows while this Java is in use, leaving it intact.
-        fs::rename(&target, &replaced)
-            .context("Cannot replace the old Java. Close the launcher and the game, then retry")?;
+        // A folder cannot be renamed while a game is running from it. Java of another
+        // version that is in use stays where it is: the new one is installed beside it.
+        if let Err(e) = fs::rename(&target, &replaced) {
+            if !other_java_in_use(store, &target) {
+                return Err(e).context(BUSY_REPLACE);
+            }
+        }
     }
     if let Err(e) = fs::rename(&root, &target) {
         let _ = fs::rename(&replaced, &target);
-        return Err(e.into());
+        return Err(e).context(BUSY_MOVE);
     }
 
     // Written last and atomically: only a complete installation is ever recorded.
     let pending = temp.join(CURRENT_FILE);
     fs::write(&pending, serde_json::to_string_pretty(manifest)?)?;
-    fs::rename(pending, store.join(CURRENT_FILE))?;
+    fs::rename(pending, store.join(CURRENT_FILE)).context(BUSY_MOVE)?;
 
     installed(store).ok_or_else(|| anyhow!("Java installation failed"))
 }
@@ -127,6 +143,22 @@ fn install_from(
 /// Named after the checksum: another Java build never continues this file.
 fn partial_file(store: &Path, manifest: &Manifest) -> PathBuf {
     store.join(format!("{PARTIAL_PREFIX}{}.part", manifest.sha256.to_ascii_lowercase()))
+}
+
+/// An installed Java of another version is still in the `updates` folder, and was installed
+/// by this prestarter: Java of a launcher installed on this computer is not ours to move.
+fn other_java_in_use(store: &Path, target: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(store.join("updates")) else {
+        return false;
+    };
+    let ours = fs::read_to_string(store.join(CURRENT_FILE))
+        .ok()
+        .and_then(|json| serde_json::from_str::<Manifest>(&json).ok());
+    let ours = ours.is_some_and(|manifest| java_dir(store, &manifest) != target);
+    ours && entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("jre-27") && entry.path().is_dir()
+    })
 }
 
 fn remove_if_exists(dir: &Path) -> io::Result<()> {
@@ -147,9 +179,12 @@ fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
 
 /// Unpacking folders left by a closed or crashed prestarter. Only one prestarter
 /// runs at a time, so none of them is in use. Java folders are never touched.
+/// Old versions of Java are removed too, as long as no game is still running from them.
 pub fn remove_temp_folders(store: &Path) {
-    for entry in entries_starting_with(store, TEMP_PREFIX) {
-        let _ = fs::remove_dir_all(entry);
+    for prefix in [TEMP_PREFIX, REPLACED_PREFIX] {
+        for entry in entries_starting_with(store, prefix) {
+            let _ = fs::remove_dir_all(entry);
+        }
     }
 }
 
@@ -185,7 +220,8 @@ fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<(
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            io::copy(&mut entry, &mut File::create(path)?)?;
+            io::copy(&mut entry, &mut File::create(&path)?)
+                .with_context(|| format!("Cannot unpack {}", path.display()))?;
         }
         progress(i as u64 + 1, total);
     }
@@ -334,7 +370,7 @@ mod tests {
             let body = tar_gz(java_path());
             let manifest = manifest(&body);
             let url = serve_interrupted(body, ranges);
-            install(&store, &[&url], &manifest, &mut |_, _| {}, &mut |_, _| {}).unwrap();
+            install(&store, &[&url], &manifest, true, &mut |_, _| {}, &mut |_, _| {}).unwrap();
             assert!(!partial_file(&store, &manifest).exists());
             fs::remove_dir_all(store).unwrap();
         }
@@ -359,6 +395,20 @@ mod tests {
         remove_temp_folders(&store);
         assert!(!store.join(format!("{TEMP_PREFIX}1")).exists());
         assert!(store.join("updates").exists());
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn forgets_an_unfinished_download_when_asked() {
+        let store = temp_store("fresh");
+        let body = tar_gz(java_path());
+        let manifest = manifest(&body);
+        let partial = partial_file(&store, &manifest);
+        fs::create_dir_all(&store).unwrap();
+        fs::write(&partial, b"damaged").unwrap();
+        // The server is not contacted here: the old partial file is simply gone first.
+        let _ = install(&store, &["http://127.0.0.1:1"], &manifest, false, &mut |_, _| {}, &mut |_, _| {});
+        assert!(!partial.exists());
         fs::remove_dir_all(store).unwrap();
     }
 

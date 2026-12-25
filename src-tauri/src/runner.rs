@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File},
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -9,6 +10,14 @@ use zip::read::ZipArchive;
 
 /// Output of the launcher, kept for diagnosing failed starts.
 pub const LOG_FILE: &str = "prestarter-launcher.log";
+/// A copy of this file that the launcher runs from, e.g. `prestarter-own-HaswellTest.exe`.
+pub const OWN_COPY: &str = "prestarter-own-";
+
+/// Java of this computer that is not ours: its launcher is installed and has Java 27.
+pub struct LauncherJava {
+    pub java_home: PathBuf,
+    pub launcher_dir: PathBuf,
+}
 
 pub fn java_executable_file(java_dir: &Path) -> PathBuf {
     if cfg!(windows) {
@@ -30,20 +39,36 @@ pub fn check_launcher_attached() -> Result<()> {
     Ok(())
 }
 
-/// Start the launcher from this file with the installed Java.
+/// Start the launcher from this file with the installed Java, or with the Java of the
+/// installed launcher itself, if there is one.
 /// The caller must exit right away: a launcher update overwrites this file,
 /// which Windows forbids while the prestarter is running.
-pub fn spawn_launcher(java_dir: &Path, log: &Path) -> Result<Child> {
-    let java_exe = java_executable_file(java_dir);
+/// The launcher keeps running the Java it was started with, so on Windows that Java gets a copy
+/// of its `bin` folder: otherwise the Java here could never be replaced.
+pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Child> {
+    let (java_exe, folder) = if let Some(system) = system {
+        (java_executable_file(&system.java_home), None)
+    } else if cfg!(windows) {
+        let own_folder = java_dir.with_file_name(format!("jre-own-{}", std::process::id()));
+        copy_java(java_dir, &own_folder)?;
+        (java_executable_file(&own_folder), Some(own_folder))
+    } else {
+        (java_executable_file(java_dir), None)
+    };
 
     let current_exe = env::current_exe()?;
     let args: Vec<_> = env::args_os().skip(1).collect();
+
+    // This file cannot be updated while the launcher runs from it, so the launcher runs from
+    // a copy, and this file stays free for its update.
+    let copy = system.and_then(|system| copy_of_this_file(&system.launcher_dir));
+    let launcher_file = copy.clone().unwrap_or(current_exe);
 
     let mut command = Command::new(&java_exe);
     command
         .arg("-Dlauncher.noJavaCheck=true")
         .arg("-jar")
-        .arg(current_exe)
+        .arg(&launcher_file)
         .args(args);
     // The log of the previous start may explain a crash: keep it.
     if fs::metadata(log).is_ok_and(|m| m.len() > 0) {
@@ -58,4 +83,99 @@ pub fn spawn_launcher(java_dir: &Path, log: &Path) -> Result<Child> {
     command
         .spawn()
         .with_context(|| format!("Cannot start {}", java_exe.display()))
+        .inspect_err(|_| {
+            // The launcher needs neither a Java nor a launcher file it could not be started with.
+            if let Some(folder) = &folder {
+                let _ = fs::remove_dir_all(folder);
+            }
+            if let Some(copy) = &copy {
+                let _ = fs::remove_file(copy);
+            }
+        })
+}
+
+/// Copies the `bin` folder of Java, which is all the launcher runs from.
+fn copy_java(java_dir: &Path, copy: &Path) -> Result<()> {
+    let bin = copy.join("bin");
+    fs::create_dir_all(&bin).with_context(|| format!("Cannot create {}", bin.display()))?;
+    let files = fs::read_dir(java_dir.join("bin"))
+        .with_context(|| format!("Cannot read the bin folder of {}", java_dir.display()))?;
+    for entry in files.flatten() {
+        // A file that cannot be copied shows up when the launcher is started with it.
+        let _ = fs::copy(entry.path(), bin.join(entry.file_name()));
+    }
+    Ok(())
+}
+
+/// A copy of this file in the game folder, e.g. `prestarter-own-HaswellTest.exe`.
+fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
+    let current_exe = env::current_exe().ok()?;
+    let name = current_exe.file_name()?;
+    let copy = store.join(format!("{OWN_COPY}{}", name.to_string_lossy()));
+    fs::copy(&current_exe, &copy).ok().map(|_| copy)
+}
+
+/// Folders in `updates` that start with `jre-own-<number of a prestarter that is gone>`.
+pub fn old_java_copies(names: &[OsString], own: &str, running: impl Fn(u32) -> bool) -> Vec<OsString> {
+    names
+        .iter()
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            let pid = name.strip_prefix("jre-own-").and_then(|pid| pid.parse::<u32>().ok());
+            pid.is_some_and(|pid| name != own && !running(pid))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Java folders of launcher starts that are over.
+pub fn remove_java_copies(store: &Path) {
+    let own = format!("jre-own-{}", std::process::id());
+    let Ok(entries) = fs::read_dir(store.join("updates")) else {
+        return;
+    };
+    let names: Vec<OsString> = entries.flatten().map(|entry| entry.file_name()).collect();
+    for name in old_java_copies(&names, &own, process_running) {
+        let _ = fs::remove_dir_all(store.join("updates").join(name));
+    }
+}
+
+#[cfg(windows)]
+fn process_running(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // SAFETY: the handle is closed again if one was opened.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            false
+        } else {
+            CloseHandle(handle);
+            true
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_running(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_java_folders_of_finished_starts_only() {
+        let names: Vec<OsString> = ["jre-own-10", "jre-own-11", "jre-own-12", "jre-27.0.1.1-winX64", "jre-own-x"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let old = old_java_copies(&names, "jre-own-12", |pid| pid == 11);
+        assert_eq!(old, vec![OsString::from("jre-own-10")]);
+    }
 }
