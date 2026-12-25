@@ -5,7 +5,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{config, download, install, prepare_and_launch, system};
@@ -104,6 +104,7 @@ impl Scene {
     }
 
     fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
+        let _ = &self._guard;
         let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {});
         result.map_err(|e| format!("{e:#}"))
     }
@@ -352,29 +353,36 @@ fn fails_once_and_never_again() {
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
 
     // The next try starts the launcher with the Java of the launcher, although the server offers Java.
-    std::env::set_var("PRETEND_STARTS_FOR_EVER", "1");
+    // The start waits 20 seconds before it starts: long enough to look at what it did up to then.
+    std::env::set_var("PRETEND_STARTS_FOR_EVER", "20");
+    let _ = fs::remove_file(&s.log);
     let (done, started) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let never_ending = std::thread::spawn(move || {
         let _ = done.send(());
         let _ = prepare_and_launch(false, false, true, Duration::ZERO, &|_| {});
     });
     started.recv_timeout(Duration::from_secs(5)).unwrap();
-    // The scene is over: nothing more is pretended.
-    config::pretend_end();
-    std::env::remove_var("PRETEND_SPAWN_FAILS");
-    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
-    let command = loop {
-        let command = s.command();
-        if command.starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()) {
-            break command;
+    let until = Instant::now() + Duration::from_secs(3);
+    let prestarter_log = loop {
+        let log = s.prestarter_log();
+        if log.contains("Starting with the Java in") || Instant::now() > until {
+            break log;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(s.copy().is_file(), "{command}");
-    assert!(command.contains(&format!("-jar {}", s.copy().display())), "{command}");
+    assert!(prestarter_log.contains(&format!("Starting with the Java in {}", system_home.display())), "{prestarter_log}");
+
+    // The next scene ends this start at once and is the only one that pretends anything from now on.
+    drop(s);
+    let t = Scene::new("after");
+    std::env::set_var("PRETEND_SPAWN_FAILS", "launcher");
+    never_ending.join().unwrap();
+    std::env::remove_var("PRETEND_SPAWN_FAILS");
+    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
+    let command = t.command();
+    assert!(command.contains(&format!("-jar {}", t.copy().display())), "{command}");
 }
 
-#[cfg(windows)]
 #[cfg(windows)]
 #[test]
 fn failed_java_is_forgotten_and_the_launcher_still_starts() {

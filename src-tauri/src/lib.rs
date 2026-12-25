@@ -34,10 +34,7 @@ fn start_download(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, us
     #[cfg(not(test))]
     let use_system = use_system.unwrap_or(true);
     #[cfg(test)]
-    let use_system = {
-        let _ = use_system;
-        true
-    };
+    let use_system = use_system.unwrap_or(true);
     if BUSY.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -85,6 +82,8 @@ fn prepare_and_launch(
     min_time: Duration,
     report: &dyn Fn(Step),
 ) -> Result<()> {
+    // One start after another: the checks run in one process.
+    let _turn = one_at_a_time();
     let store = store_dir()?;
     let result = update_and_spawn(&store, reinstall, fresh, use_system, min_time, report);
     if let Err(e) = &result {
@@ -94,6 +93,17 @@ fn prepare_and_launch(
         return Err(anyhow::Error::msg(format!("{context}: {e:#}")));
     }
     result
+}
+
+#[cfg(not(test))]
+fn one_at_a_time() -> Option<std::sync::MutexGuard<'static, ()>> {
+    None
+}
+
+#[cfg(test)]
+fn one_at_a_time() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    Some(TURN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn update_and_spawn(
@@ -215,9 +225,9 @@ fn pretend_wait(time: Duration) -> Duration {
 /// The checks do not wait; "for ever" stands for a start that never ends.
 #[cfg(test)]
 fn pretend_wait(_time: Duration) -> Duration {
-    match std::env::var_os("PRETEND_STARTS_FOR_EVER") {
-        Some(_) => Duration::from_secs(3600),
-        None => Duration::ZERO,
+    match std::env::var("PRETEND_STARTS_FOR_EVER") {
+        Ok(seconds) => Duration::from_secs(seconds.parse().unwrap_or(0)),
+        Err(_) => Duration::ZERO,
     }
 }
 

@@ -8,6 +8,12 @@ use std::{
 };
 use zip::read::ZipArchive;
 
+/// The started launcher, if there is one: in the checks nothing is started.
+#[cfg(not(test))]
+pub type Started = Child;
+#[cfg(test)]
+pub type Started = Option<Child>;
+
 /// Output of the launcher, kept for diagnosing failed starts.
 pub const LOG_FILE: &str = "prestarter-launcher.log";
 /// A copy of this file that the launcher runs from, e.g. `prestarter-own-HaswellTest.exe`.
@@ -45,7 +51,7 @@ pub fn check_launcher_attached() -> Result<()> {
 /// which Windows forbids while the prestarter is running.
 /// The launcher keeps running the Java it was started with, so on Windows that Java gets a copy
 /// of its `bin` folder: otherwise the Java here could never be replaced.
-pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Option<Child>> {
+pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Started> {
     // In the checks the Java is only a folder name: nothing is started with it.
     #[cfg(test)]
     {
@@ -62,9 +68,11 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
             }
         }
         started?;
+        // The launcher is never started for real here: a process that would end at once.
+        std::thread::spawn(|| Command::new(std::env::current_exe()?).status());
         return Ok(None);
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(test))]
     {
         let (java_exe, folder) = launcher_java(java_dir, system)?;
         let current_exe = env::current_exe()?;
@@ -91,7 +99,8 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
                 let _ = fs::remove_file(copy);
             }
         }
-        Ok(Some(started?))
+        #[cfg(not(test))]
+        return Ok(started?);
     }
 }
 

@@ -67,7 +67,8 @@ pub fn pretend_end() {
         SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
         LOCK.clear_poison();
         drop(thread);
-        // Lets the next scene in.
+        // Lets the next scene in. The scene's own guard keeps the lock free until the thread ends,
+        // so the lock is dropped here once more than it was taken: it is taken back and dropped at once.
         drop(LOCK.lock());
     }
 }
