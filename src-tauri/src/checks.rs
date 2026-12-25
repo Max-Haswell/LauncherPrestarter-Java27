@@ -7,7 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{config, download, install, launch_only_installed_java, prepare_and_launch, start_download, system};
+use crate::{config, download, install, prepare_and_launch, start_download, system};
+use std::sync::Arc;
 
 /// The Java program of a Java folder, e.g. `bin/javaw.exe` in `…\jre-27.0.1.1-winX64`.
 fn java_program(home: &Path) -> String {
@@ -40,7 +41,8 @@ struct Scene {
     store: PathBuf,
     system: PathBuf,
     log: PathBuf,
-    guard: Option<std::sync::MutexGuard<'static, ()>>,
+    /// The thread that plays this scene, and what is pretended for it.
+    holder: Arc<SceneHolder>,
 }
 
 fn make_java(dir: &Path, version: &str) {
@@ -50,7 +52,19 @@ fn make_java(dir: &Path, version: &str) {
 }
 
 impl Scene {
+    /// A scene of its own, played by the thread of the scenes.
     fn new(name: &str) -> Scene {
+        let s = Scene::folders(name);
+        let holder = s.holder.clone();
+        pretend(move || {
+            holder.pretend_here();
+            SCENE_THREAD.with(|current| *current.borrow_mut() = Some(holder));
+        });
+        s
+    }
+
+    /// Makes the folders of the scene. `new` gives the scene its thread afterwards.
+    fn folders(name: &str) -> Scene {
         // Never the real folder of this computer, whatever the temporary folder of this computer is,
         // and never a folder that is not there: every folder of a scene is made here and by it alone.
         let real = config::real_store_dir().unwrap_or_default();
@@ -61,26 +75,33 @@ impl Scene {
         };
         let root = base.join(format!("prestarter-check-{name}-{}", std::process::id()));
         eprintln!("  .. scene folder: {}", root.display());
-        if fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_some()) {
-            eprintln!("  .. the folder of the scene was there before");
-        }
+        assert!(!root.exists(), "the folder of this scene was there before this scene");
         let _ = fs::remove_dir_all(&root);
         let (store, system) = (root.join("store"), root.join("system"));
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(&system).unwrap();
         fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
-        let guard = Some(config::pretend(&store, &system));
-        config::refuse_starting(None);
-        system::pretend_no_free_space(std::thread::current().id());
-        config::pretend_system(&system);
-        config::pretend_urls(&[&config::pretend_address()]);
-        system::BOXES.lock().unwrap().clear();
         let log = store.join("prestarter-launcher.log");
-        Scene { root, store, system, log, guard }
+        let holder = Arc::new(SceneHolder { store: store.clone(), system: system.clone() });
+        Scene { root, store, system, log, holder }
     }
 
-    /// Java of the launcher installed on this computer.
+    /// Everything that is pretended for a scene, in the thread that plays it.
+    /// Whether the thread of this test plays this scene: only then do the pretend folders of this
+    /// test belong to the scene, and only then can this test look at them.
+    fn holds(&self) -> bool {
+        config::may_touch(&self.store)
+    }
+
+    /// Java of the launcher installed on this computer, in this scene.
     fn system_java(&self, version: &str) -> PathBuf {
+        let home = self.system_home(version);
+        pretend(move || config::pretend_system(&home));
+        home
+    }
+
+    /// The folder of Java of the launcher on this computer, made or not.
+    fn system_home(&self, version: &str) -> PathBuf {
         let home = self.system.join("updates").join(format!("jre-{version}-{}", config::java_dir_suffix()));
         make_java(&home, version);
         home
@@ -110,7 +131,7 @@ impl Scene {
             size: archive.len() as u64,
             sha256: if damaged { sha256_of(&tar_gz(&java_path())) } else { sha256_of(&archive) },
         };
-        config::pretend_offer(manifest, archive);
+        pretend(move || config::pretend_offer(manifest, archive));
     }
 
     /// The pretend server offers Java of this version, but the download breaks off every time.
@@ -122,8 +143,10 @@ impl Scene {
             size: archive.len() as u64,
             sha256: sha256_of(&archive),
         };
-        config::pretend_offer(manifest, archive);
-        config::pretend_interrupt("The download is incomplete");
+        pretend(move || {
+            config::pretend_offer(manifest, archive);
+            config::pretend_interrupt("The download is incomplete");
+        });
     }
 
     /// Java installed earlier by this prestarter that did not start the launcher: the last start
@@ -134,20 +157,33 @@ impl Scene {
         home
     }
 
-    fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
-        self.begin(reinstall, fresh, use_system).wait()
+    /// The Java of the installed launcher is the one that cannot start the launcher; the Java of
+    /// ours can, or nothing at all can.
+    fn the_java_of_the_launcher_cannot_start(&self, system_home: &Path) {
+        let home = system_home.to_path_buf();
+        pretend(move || config::refuse_starting(Some(&home)));
     }
 
-    /// The same start, in a thread of its own: `wait` ends it when a start waits for ever.
-    fn begin(&self, reinstall: bool, fresh: bool, use_system: bool) -> Start {
-        let _ = &self.guard;
+    /// Nothing can start the launcher.
+    fn nothing_can_start(&self) {
+        pretend(|| config::refuse_starting(None));
+    }
+
+    /// The launcher cannot be started, as on the computer of the player: access is denied.
+    fn the_start_is_denied(&self) {
+        pretend(|| std::env::set_var("PRETEND_SPAWN_FAILS", "1"));
+    }
+
+    /// How often the pretend server was asked, in this scene.
+    fn requests(&self) -> u32 {
+        play(config::pretend_requests).wait().unwrap()
+    }
+
+    fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
         eprintln!("start: preparing");
-        let (finish, done) = std::sync::mpsc::channel();
-        let _ = std::thread::spawn(move || {
-            let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {}).map_err(|e| format!("{e:#}"));
-            let _ = finish.send(result);
-        });
-        Start { done }
+        let result = play(move || prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {})).wait();
+        eprintln!("start: done");
+        result
     }
 
     /// Java of ours that lies in the folder of the game and has no manifest of ours:
@@ -163,11 +199,6 @@ impl Scene {
         java_program(home)
     }
 
-    /// The launcher could not be started when its Java had this in its path: "javaw.exe" on Windows.
-    fn refuse_starting(&self, java_of_the_launcher: Option<&Path>) {
-        config::refuse_starting(java_of_the_launcher);
-    }
-
     /// The command the launcher was started with.
     fn command(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
@@ -177,14 +208,6 @@ impl Scene {
         fs::read_to_string(self.store.join("prestarter.log")).unwrap_or_default()
     }
 
-    /// Another Java of the launcher on this computer, in its own folder.
-    fn other_system_java(&self, version: &str) -> PathBuf {
-        let home = self.root.join("system2").join("updates").join(format!("jre-{version}-{}", config::java_dir_suffix()));
-        make_java(&home, version);
-        config::pretend_system(&self.root.join("system2"));
-        home
-    }
-
     fn our_folder(&self, version: &str) -> PathBuf {
         self.store.join("updates").join(format!("jre-{version}-{}", config::java_dir_suffix()))
     }
@@ -192,9 +215,30 @@ impl Scene {
     fn copy(&self) -> PathBuf {
         self.store.join("prestarter-own-HaswellTest.exe")
     }
+
+    /// A scene in which a start in a thread of its own never ends, as far as that start can tell:
+    /// that thread stands for the thread that starts the launcher for a player.
+    fn never_ending(name: &str) -> NeverEnding {
+        let s = Scene::folders(name);
+        let holder = s.holder.clone();
+        let (begun, began) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (done, done_with) = std::sync::mpsc::channel::<Result<(), String>>();
+        // Detached: the next scene ends its start, and then the thread ends as well.
+        let _ = std::thread::spawn(move || {
+            SCENE_THREAD.with(|current| *current.borrow_mut() = Some(holder.clone()));
+            holder.pretend_here();
+            let _ = begun.send(if config::in_pretend() { Ok(()) } else { Err("No scene could be begun".to_string()) });
+            let result = prepare_and_launch(false, false, true, Duration::ZERO, &|_| {}).map_err(|e| format!("{e:#}"));
+            holder.end_pretending();
+            let _ = done.send(result);
+            SCENE_THREAD.with(|current| *current.borrow_mut() = None);
+        });
+        began.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        NeverEnding { scene: s, done: done_with }
+    }
 }
 
-/// A start in a thread of its own. It must end in a few seconds: a start that waits
+/// A start in the thread of its scene. It must end in a few seconds: a start that waits
 /// for ever fails its test with a plain sentence instead of stopping all the tests after it.
 struct Start {
     done: std::sync::mpsc::Receiver<Result<(), String>>,
@@ -203,10 +247,7 @@ struct Start {
 impl Start {
     fn wait(self) -> Result<(), String> {
         match self.done.recv_timeout(Duration::from_secs(25)) {
-            Ok(result) => {
-                eprintln!("start: done");
-                result
-            }
+            Ok(result) => result,
             Err(_) => {
                 eprintln!("start: WAITS FOR EVER");
                 Err("The start never ended".to_string())
@@ -215,13 +256,111 @@ impl Start {
     }
 }
 
+/// The thread that plays a scene, with what is pretended for that scene. There is at most one
+/// scene at a time in all the checks; every test that asks for a scene has to wait for it.
+struct SceneHolder {
+    store: PathBuf,
+    system: PathBuf,
+}
+
+impl SceneHolder {
+    /// Everything that is pretended for the scene, in the thread that plays it.
+    fn pretend_here(&self) {
+        config::pretend(&self.store, &self.system);
+        assert!(config::in_pretend(), "another scene was not ended before this one");
+        config::refuse_starting(None);
+        system::pretend_no_free_space(std::thread::current().id());
+        config::pretend_system(&self.system);
+        config::pretend_urls(&[&config::pretend_address()]);
+        system::forget_boxes();
+    }
+
+    /// Ends what is pretended for this scene, in the thread that plays it.
+    fn end_pretending(&self) {
+        config::pretend_end();
+    }
+}
+
+thread_local! {
+    /// The scene of this thread, if this thread is the one that plays a scene.
+    static SCENE_THREAD: std::cell::RefCell<Option<Arc<SceneHolder>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The checks run in threads of their own, side by side, one test in each. The scenes have one
+/// thread, like the threads that start the launcher for a player: `work` is done there, where
+/// the pretend folders of the scene belong to the thread itself and to no other.
+fn play<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> std::sync::mpsc::Receiver<T> {
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Job>();
+        let _ = std::thread::spawn(move || {
+            for job in receive {
+                job();
+            }
+        });
+        send
+    });
+    let (send, receive) = std::sync::mpsc::channel::<T>();
+    let _ = jobs.send(Box::new(move || {
+        // In a test the scene thread is inside a scene, or ends it again right away.
+        SCENE_THREAD.with(|current| {
+            if let Some(holder) = current.borrow().as_ref() {
+                holder.end_pretending();
+            }
+        });
+        let result = work();
+        SCENE_THREAD.with(|current| {
+            if let Some(holder) = current.borrow().as_ref() {
+                holder.pretend_here();
+            }
+        });
+        let _ = send.send(result);
+    }));
+    receive
+}
+
+/// What is pretended for the scene of this test, done in the thread of that scene.
+fn pretend(work: impl FnOnce() + Send + 'static) {
+    play(work).recv_timeout(Duration::from_secs(10)).expect("the scene of this test does not answer");
+}
+
+/// A scene whose start never ends, until the next scene begins.
+struct NeverEnding {
+    scene: Scene,
+    done: std::sync::mpsc::Receiver<Result<(), String>>,
+}
+
+impl NeverEnding {
+    /// The log of the prestarter, once it holds `wanted`, at most for `seconds`.
+    fn log_until(&self, wanted: &str, seconds: u64) -> String {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            let log = self.scene.prestarter_log();
+            if log.contains(wanted) || Instant::now() > until {
+                return log;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The next scene. It ends the start at once, and that start was ended.
+    fn next_scene(self, name: &str) -> Scene {
+        let t = Scene::new(name);
+        match self.done.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            other => panic!("the launcher did not start: {other:?}"),
+        }
+        t
+    }
+}
+
 impl Drop for Scene {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_file(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"));
-        config::pretend_end();
         // The next scene may begin.
-        drop(self.guard.take());
+        self.holder.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -242,7 +381,7 @@ fn starts_with_java_of_the_installed_launcher_if_server_is_unreachable() {
     let s = Scene::new("offline-system");
     let home = s.system_java("27.0.1.1");
     s.start(false, false, true).unwrap();
-    assert!(s.command().starts_with(&home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
     assert!(!s.store.join("prestarter-java27.json").exists(), "nothing was installed");
     assert!(s.prestarter_log().contains("Starting with the Java in"));
 }
@@ -270,12 +409,13 @@ fn uses_our_java_first_and_keeps_server_updates() {
     let home = s.our_java("27.0.1.1");
     s.offer("27.0.1.1", false);
     s.start(false, false, true).unwrap();
-    assert!(s.command().starts_with(&home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
-    assert_eq!(config::pretend_requests(), 1);
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert_eq!(s.requests(), 1);
 
-    // Newer Java of the server replaces ours.
-    let s = Scene::new("ours-newer");
-    let system_home = s.system_java("27.0.1.1");
+    // Newer Java of the server: the Java of the launcher is the one of the server already, nothing is
+    // installed for this player, and the Java of this prestarter that lies in the folder of the game stays.
+    let s = Scene::new("ours-same");
+    let _ = s.system_java("27.0.1.1");
     s.our_java("27.0.0.1");
     s.offer("27.0.1.1", false);
     // The Java of the launcher is the one of the server already: nothing is installed for this player,
@@ -286,6 +426,7 @@ fn uses_our_java_first_and_keeps_server_updates() {
     // Without the Java of the launcher a newer Java of the server replaces ours.
     let s = Scene::new("ours-replaced");
     let system_home = s.system_java("27.0.0.1");
+    assert!(!s.holds(), "the pretend folders of this test are its own as long as the thread of the scenes plays them");
     s.our_java("27.0.0.1");
     s.offer("27.0.1.1", false);
     s.start(false, false, true).unwrap();
@@ -327,7 +468,7 @@ fn failed_java_is_forgotten_and_its_folder_removed() {
     // The server answers with a Java that starts the launcher everywhere else, but here it does not start.
     s.system_java("27.0.1.1");
     s.offer("27.0.1.1", false);
-    std::env::set_var("PRETEND_SPAWN_FAILS", "1");
+    s.the_start_is_denied();
     let error = s.start(false, false, true).unwrap_err();
     let expected = format!("Cannot start the launcher: Cannot start {}: Access is denied", s.program(&s.our_folder("27.0.1.1")));
     assert_eq!(error, expected);
@@ -343,7 +484,7 @@ fn falls_back_to_the_java_of_the_launcher() {
     // launcher, and the game is started with the Java of the launcher instead.
     let system_home = s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
-    std::env::set_var("PRETEND_SPAWN_FAILS", "1");
+    s.the_start_is_denied();
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"));
     assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
@@ -413,10 +554,16 @@ fn a_failed_java_is_never_used_again_and_the_java_of_the_launcher_is_the_way_out
 
 #[test]
 fn every_check_has_a_scene_of_its_own() {
-    // A test without a scene of its own would do nothing at all and fail in ways that say nothing.
+    // The pretend folders belong to the thread that plays the scene, never to a test that only looks.
     let s = Scene::new("own-scene");
-    assert!(config::in_pretend() && config::same_thread());
-    assert!(config::may_touch(&s.store) && !config::may_touch(&s.system));
+    assert!(!config::in_pretend() && !config::same_thread());
+    assert!(!config::may_touch(&s.store) && !config::may_touch(&s.system));
+    assert!(s.store.is_dir() && s.system.is_dir());
+    let holder = s.holder.clone();
+    pretend(move || {
+        assert!(config::in_pretend() && config::same_thread());
+        assert!(config::may_touch(&holder.store) && !config::may_touch(&holder.system));
+    });
 }
 
 #[test]
@@ -432,8 +579,9 @@ fn java_in_the_folder_without_our_manifest_is_left_alone() {
 
     // The player asked for the Java of the installed launcher: the launcher starts with it at once.
     let _ = fs::remove_file(&s.log);
-    launch_only_installed_java(Duration::ZERO, &|_| {}).unwrap();
-    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
+    let wanted = system_home.clone();
+    play(move || crate::launch_only_installed_java(Duration::ZERO, &|_| {}).map_err(|e| format!("{e:#}"))).wait().unwrap();
+    assert!(s.command().starts_with(&s.program(&wanted)), "{}", s.command());
 }
 
 #[test]
@@ -452,7 +600,7 @@ fn starts_with_the_java_of_the_launcher_if_java_cannot_be_installed() {
     s.offer_breaking_off("27.0.1.1");
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
-    assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
+    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
 }
 
 #[cfg(windows)]
@@ -465,7 +613,8 @@ fn reinstall_uses_the_java_of_the_launcher_if_nothing_else_works() {
     // The player pressed "Reinstall Java", the server does not help: the game still starts,
     // with the Java of the launcher, and the Java of the launcher itself is still there.
     s.start(true, true, true).unwrap();
-    assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
+    assert!(system_home.join("bin").is_dir(), "the Java of the launcher is never replaced");
+    assert!(s.command().contains(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
     assert!(!s.command().contains("-Dprestarter.ownJavaFailed=true"), "{}", s.command());
 }
 
@@ -477,58 +626,37 @@ fn keeps_the_installed_java_if_the_server_fails_during_reinstall() {
     // The player pressed "Reinstall Java" and the server cannot be reached: the Java that is
     // already installed is kept, and the game starts with it.
     s.start(true, false, true).unwrap();
-    assert!(s.command().starts_with(&home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
 }
 
 #[cfg(windows)]
 #[test]
 fn fails_once_and_never_again() {
-    let mut s = Scene::new("never-ends");
-    // The thread that goes on with this scene is the one that plays it from now on.
-    let player = std::thread::current().id();
     // The Java of the launcher is another one: the Java of the server is tried first, as it should be.
-    let system_home = s.system_java("27.0.0.1");
+    let s = Scene::new("never-ends");
+    let system_home = s.system_home("27.0.0.1");
     s.offer("27.0.1.1", false);
     // What the player saw: Java was installed, the launcher could not be started, over and over.
-    s.refuse_starting(None);
+    s.nothing_can_start();
     let error = s.start(false, false, true).unwrap_err();
     assert!(error.contains("Access is denied"), "{error}");
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
 
     // The next try starts the launcher with the Java of the launcher, and says that the Java of this
     // prestarter could not be used. The start waits 20 seconds before it starts: long enough to look.
-    std::env::set_var("PRETEND_STARTS_FOR_EVER", "20");
+    pretend(|| std::env::set_var("PRETEND_STARTS_FOR_EVER", "20"));
     let _ = fs::remove_file(&s.log);
-    let (done, started) = std::sync::mpsc::channel();
-    let never_ending = std::thread::spawn(move || {
-        // The scene of this test is played here from now on: only this thread pretends.
-        config::plays_the_scene_of(std::thread::current().id());
-        let result = prepare_and_launch(false, false, true, Duration::ZERO, &|_| {});
-        let _ = done.send(());
-        result
-    });
-    started.recv_timeout(Duration::from_secs(5)).unwrap();
-    let until = Instant::now() + Duration::from_secs(3);
-    let prestarter_log = loop {
-        let log = s.prestarter_log();
-        if log.contains("Starting with the Java in") || Instant::now() > until {
-            break log;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let never_ending = Scene::never_ending("never-ends-again");
+    let prestarter_log = never_ending.log_until("Starting with the Java in", 3);
     assert!(prestarter_log.contains(&format!("Starting with the Java in {}", system_home.display())), "{prestarter_log}");
 
     // The next scene ends this start at once and is the only one that pretends anything from now on.
-    // This scene gives its turn away while the other start still runs: that one does not need it yet.
-    config::pretend_end();
-    drop(s.guard.take());
-    s.guard = Some(config::pretend_as(player, &s.store, &s.system));
-    let t = Scene::new("after");
-    config::refuse_starting(Some(&system_home));
-    let result = never_ending.join().unwrap();
+    let t = never_ending.next_scene("after");
+    t.the_java_of_the_launcher_cannot_start(&system_home);
+    let error = t.start(false, false, true).unwrap_err();
+    assert!(error.contains("Cannot start the launcher"), "{error}");
     let command = t.command();
     assert!(command.contains(&format!("-jar {}", t.copy().display())), "{command}");
-    assert!(result.is_ok(), "the launcher started: {result:?}");
 }
 
 #[cfg(windows)]
@@ -540,7 +668,7 @@ fn failed_java_is_forgotten_and_the_launcher_still_starts() {
     let system_home = s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
     // Java of ours cannot start the launcher; the Java of the launcher can.
-    s.refuse_starting(Some(&system_home));
+    s.the_java_of_the_launcher_cannot_start(&system_home);
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"));
     assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());

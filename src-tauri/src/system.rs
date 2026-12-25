@@ -50,9 +50,15 @@ pub fn pretend_no_free_space(thread: std::thread::ThreadId) {
     *PRETEND_NO_FREE_SPACE_OF.lock().unwrap() = Some(thread);
 }
 
-/// Set by the checks: the texts a message box was asked to show.
+/// Set by the checks: the texts a message box was asked to show. Never poisoned: a test that
+/// failed cannot make the next one fail as well.
 #[cfg(test)]
 pub static BOXES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn forget_boxes() {
+    BOXES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 /// Free bytes available on the disk of an existing folder, if the system can tell.
 #[cfg(windows)]
