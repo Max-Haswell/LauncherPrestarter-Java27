@@ -128,6 +128,25 @@ pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
     executable.is_file().then_some(home)
 }
 
+/// Java that is already present, without requiring a Prestarter installation manifest.
+/// The working store comes first. A standalone EXE may also have its own Java beside it;
+/// that is considered system Java and is ignored when `use_system` is false.
+/// This is a read-only fallback: the caller must not delete or replace this Java.
+pub fn find_existing_java(store: &Path, use_system: bool) -> Option<std::path::PathBuf> {
+    let executable = std::env::current_exe().ok();
+    find_existing_java_at(store, executable.as_deref(), use_system)
+}
+
+fn find_existing_java_at(store: &Path, executable: Option<&Path>, use_system: bool) -> Option<std::path::PathBuf> {
+    if let Some(java_home) = find_java_in(store) {
+        return Some(java_home);
+    }
+    if !use_system {
+        return None;
+    }
+    find_java_in(executable?.parent()?)
+}
+
 /// Newest `jre-27*` folder name.
 fn java27_in(names: &[OsString]) -> Option<OsString> {
     names
@@ -470,6 +489,35 @@ mod tests {
             .join("bin")
             .join("javaw.exe");
         assert!(folders_of_the_running_java(&javaw).is_some());
+    }
+
+    #[test]
+    fn finds_existing_java_without_using_the_exe_as_java_home() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("Games").join("Haswell.Test");
+        let desktop = root.join("Desktop");
+        let executable = desktop.join("Haswell.Test.exe");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::write(&executable, b"exe").unwrap();
+
+        let store_home = store.join("updates").join("jre-27.0.1.1-winX64");
+        let store_java = crate::runner::java_executable_file(&store_home);
+        fs::create_dir_all(store_java.parent().unwrap()).unwrap();
+        fs::write(&store_java, b"java").unwrap();
+        assert_eq!(find_existing_java_at(&store, Some(&executable), true), Some(store_home.clone()));
+
+        fs::remove_dir_all(store.join("updates")).unwrap();
+        let executable_home = desktop.join("updates").join("jre-27.0.1.1-winX64");
+        let executable_java = crate::runner::java_executable_file(&executable_home);
+        fs::create_dir_all(executable_java.parent().unwrap()).unwrap();
+        fs::write(&executable_java, b"java").unwrap();
+        assert_eq!(find_existing_java_at(&store, Some(&executable), true), Some(executable_home));
+        assert_eq!(find_existing_java_at(&store, Some(&executable), false), None);
+
+        fs::remove_dir_all(desktop.join("updates")).unwrap();
+        assert_eq!(find_existing_java_at(&store, Some(&executable), true), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// The Windows system folder stands in for `C:\Games\Haswell.Test`.

@@ -264,6 +264,13 @@ pub(crate) fn update_and_spawn(
             }
             java
         }
+        (Err(e), None, None) => {
+            if let Some(java_home) = system::find_existing_java(store, use_system) {
+                system::log(store, &format!("Java cannot be installed ({e:#}). Trying the existing Java in {}", java_home.display()));
+                return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
+            }
+            return Err(e);
+        }
         (Err(e), _, Some(system)) => {
             system::log(store, &format!("Java cannot be installed ({e:#}). Trying the Java in {}", system.java_home.display()));
             return launch_with_system_java(store, &system, ours_failed, started, min_time, report);
@@ -360,6 +367,25 @@ fn launch_with_system_java(
     };
     system::log(store, &format!("Starting with the Java in {} and {}={}", java.java_home.display(), runner::ARG_OUR_JAVA_FAILED, "true"));
     spawn_launcher(&java.java_home, Some(system), &log, true)
+        .map(|_| ())
+        .map_err(|e| e.context(NOT_STARTED))
+}
+
+/// Start with Java that is already on disk, even when this Prestarter has no installation manifest.
+/// This fallback is read-only: a failed start must not delete Java that belongs to the launcher.
+fn launch_with_existing_java(
+    store: &Path,
+    java_home: &Path,
+    ours_failed: bool,
+    started: Instant,
+    min_time: Duration,
+    report: &dyn Fn(Step),
+) -> Result<()> {
+    report(Step::Running);
+    wait_for_the_window(min_time.saturating_sub(started.elapsed()));
+    let log = store.join(LOG_FILE);
+    system::log(store, &format!("Starting with the existing Java in {}", java_home.display()));
+    runner::spawn_existing_launcher(java_home, None, &log, ours_failed)
         .map(|_| ())
         .map_err(|e| e.context(NOT_STARTED))
 }

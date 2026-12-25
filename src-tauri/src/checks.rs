@@ -595,6 +595,18 @@ fn every_check_has_a_scene_of_its_own() {
 }
 
 #[test]
+fn standalone_uses_existing_java_when_the_server_is_unreachable() {
+    let s = Scene::new("standalone-existing");
+    // No manifest and no Java of an installed launcher: this is Java already on disk, not an
+    // installation that this Prestarter may delete or replace.
+    let home = s.stray_java("27.0.0.1");
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(home.join("bin").is_dir(), "the existing Java is not removed");
+    assert!(!s.store.join("prestarter-java27.json").exists(), "no installation manifest is invented");
+}
+
+#[test]
 fn java_in_the_folder_without_our_manifest_is_left_alone() {
     let s = Scene::new("stray");
     let stray = s.stray_java("27.0.0.1");

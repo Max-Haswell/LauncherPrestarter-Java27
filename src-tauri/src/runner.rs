@@ -74,6 +74,24 @@ fn custom_dir_argument(store: &Path) -> Option<OsString> {
 /// `ours_failed` is true when the Java of this prestarter could not be used; the launcher is
 /// then started with Java of the installed launcher, if there is one, and told so.
 pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path, ours_failed: bool) -> Result<Started> {
+    spawn_launcher_impl(java_dir, system, log, ours_failed, true)
+}
+
+/// Start with Java that was already present, but was not necessarily installed by this Prestarter.
+/// Unlike a Java installed by this Prestarter, it must survive a failed start.
+pub fn spawn_existing_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path, ours_failed: bool) -> Result<Started> {
+    spawn_launcher_impl(java_dir, system, log, ours_failed, false)
+}
+
+fn spawn_launcher_impl(
+    java_dir: &Path,
+    system: Option<&LauncherJava>,
+    log: &Path,
+    ours_failed: bool,
+    remove_on_failure: bool,
+) -> Result<Started> {
+    #[cfg(test)]
+    let _ = remove_on_failure;
     // In the checks the Java is only a folder name: nothing is started with it.
     #[cfg(test)]
     {
@@ -109,10 +127,12 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
                 let started = started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
                 if started.is_err() {
                     let _ = fs::remove_file(&renamed);
-                    if let Some(folder) = &folder {
-                        let _ = fs::remove_dir_all(folder);
+                    if remove_on_failure {
+                        if let Some(folder) = &folder {
+                            let _ = fs::remove_dir_all(folder);
+                        }
+                        remove_java_in_use(store_of_log(log), java_dir);
                     }
-                    remove_java_in_use(store_of_log(log), java_dir);
                 }
                 return Ok(started?);
             }
@@ -128,7 +148,9 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
                     if let Some(folder) = &folder {
                         let _ = fs::remove_dir_all(folder);
                     }
-                    remove_java_in_use(store_of_log(log), java_dir);
+                    if remove_on_failure {
+                        remove_java_in_use(store_of_log(log), java_dir);
+                    }
                 }
                 return Ok(started?);
             }
@@ -157,7 +179,9 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
             }
             // A Java of this prestarter that does not start the launcher is no Java to keep:
             // it goes, and the next start downloads it again.
-            remove_java_in_use(log.parent().unwrap_or(Path::new("")), java_dir);
+            if remove_on_failure {
+                remove_java_in_use(log.parent().unwrap_or(Path::new("")), java_dir);
+            }
         }
         #[cfg(not(test))]
         return Ok(started?);
