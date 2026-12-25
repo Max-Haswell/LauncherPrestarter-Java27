@@ -115,7 +115,7 @@ pub fn install(
     remove_if_exists(&temp)?;
     fs::create_dir_all(&temp)?;
 
-    let result = install_from(store, &temp, base_urls, manifest, on_download, on_extract);
+    let result = install_from(store, &temp, base_urls, manifest, allow_pending, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
     if result.is_ok() {
         let _ = fs::remove_file(&archive);

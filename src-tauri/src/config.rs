@@ -1,6 +1,4 @@
-#[cfg(not(windows))]
-use anyhow::anyhow;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]

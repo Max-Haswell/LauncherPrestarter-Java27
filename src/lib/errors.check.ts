@@ -29,9 +29,25 @@ if (
 }
 report("Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)", "access", /администратора|administrator/, false);
 // A player is never asked to delete anything by hand.
-for (const message of ["Cannot unpack C:\\Games\\Haswell.Test\\a.dll: Access is denied. (os error 5)", "Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)", "Cannot start the launcher: Cannot start C:\\x\\javaw.exe", "Something else"]) {
-    if (/удал|delete/i.test(texts.ru.explain(message) + texts.en.explain(message))) {
+for (const message of [
+    "Cannot unpack C:\\Games\\Haswell.Test\\a.dll: Access is denied. (os error 5)",
+    "Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)",
+    "Cannot start the launcher: Cannot start C:\\x\\javaw.exe",
+    "Cannot replace the old Java. Close the launcher and the game, then retry",
+    "Something else",
+]) {
+    if (/удалит|удалите|удали\b|delete|remove (the )?(folder|file)/i.test(texts.ru.explain(message) + " / " + texts.en.explain(message))) {
         throw new Error(`Asks the player to delete something: ${message}`);
+    }
+}
+for (const message of [
+    "Cannot replace the old Java. Close the launcher and the game, then retry",
+    "Cannot start the launcher: Cannot start C:\\x\\javaw.exe",
+    "Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)",
+    "Something else",
+]) {
+    if (!/Повторить/.test(texts.ru.explain(message)) || !/Retry/.test(texts.en.explain(message))) {
+        throw new Error(`Does not tell the player to try again: ${message}`);
     }
 }
 report("Checksum mismatch: the downloaded Java archive is damaged", "damaged", /с ошибкой|correctly/, true);
