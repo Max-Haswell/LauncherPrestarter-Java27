@@ -1,6 +1,11 @@
-name: Manual Build (All Platforms)
+name: Build and release (All Platforms)
 
 on:
+  # A normal push to an Arena development branch produces a new release after a
+  # successful build. The version commit uses [skip ci] to prevent a release loop.
+  push:
+    branches:
+      - 'arena/**'
   workflow_dispatch:
     inputs:
       ref:
@@ -28,10 +33,65 @@ env:
   CARGO_TERM_COLOR: always
   PRESTARTER_JAVA_URL: ${{ inputs.java_url || vars.PRESTARTER_JAVA_URL }}
   PRESTARTER_PUBLIC_KEY: ${{ inputs.public_key || vars.PRESTARTER_PUBLIC_KEY }}
-  PRESTARTER_ALLOW_HTTP: ${{ inputs.allow_http && '1' || '' }}
+  PRESTARTER_ALLOW_HTTP: ${{ inputs.allow_http && '1' || vars.PRESTARTER_ALLOW_HTTP || '' }}
+
+concurrency:
+  # Serialize automatic releases so two pushes cannot choose the same next tag.
+  group: ${{ github.event_name == 'push' && 'prestarter-auto-release' || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.automatic.outputs.tag || steps.manual.outputs.tag }}
+      sha: ${{ steps.automatic.outputs.sha }}
+    steps:
+      - name: Checkout branch for automatic release
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Use latest branch tip and tags
+        if: github.event_name == 'push'
+        run: |
+          git pull --ff-only origin "$GITHUB_REF_NAME"
+          git fetch --tags origin
+
+      - name: Prepare next release
+        id: automatic
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          TAG="$(python3 scripts/prepare-release.py)"
+          if ! git diff --quiet -- package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
+            git commit -m "chore: release $TAG [skip ci]"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
+          {
+            echo "tag=$TAG"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Manual release tag
+        id: manual
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.event_name == 'push' && needs.prepare.outputs.sha || inputs.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -88,12 +148,17 @@ jobs:
         run: yarn install --frozen-lockfile
 
       - name: Check and test
-        # Tauri test binaries lack the Windows manifest, so tests run on Linux only.
+        # Use the same isolated test environment as the checks workflow. The
+        # production build below still uses the configured Java server.
         if: matrix.os == 'ubuntu-latest'
+        env:
+          PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27
+          PRESTARTER_ALLOW_HTTP: '1'
+          PRESTARTER_PUBLIC_KEY: ''
         run: |
           yarn check:types
           yarn build
-          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
+          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --test-threads=1
 
       - name: Build (tauri, target ${{ matrix.target }})
         run: yarn tauri build --target ${{ matrix.target }}
@@ -129,15 +194,16 @@ jobs:
           path: all-platforms-builds.zip
 
   release:
-    needs: build
-    if: ${{ inputs.release_tag != '' }}
+    needs: [build, prepare]
+    if: ${{ always() && needs.build.result == 'success' && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.event_name == 'push' && needs.prepare.outputs.sha || inputs.ref }}
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -147,8 +213,11 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          if [ -z "$PRESTARTER_JAVA_URL" ]; then
+            echo "Refusing to release without PRESTARTER_JAVA_URL"; exit 1
+          fi
           case "$PRESTARTER_JAVA_URL" in
             *.invalid*|*example.com*) echo "Refusing to release with a test server address"; exit 1 ;;
           esac

@@ -62,6 +62,10 @@ Linux и macOS: папка `GravitLauncherStore/updates` в пользовате
 
 Положите собранный `Prestarter.exe` в рабочую папку LaunchServer, выполните `modules load Prestarter` и `build`.
 
+## Автоматические релизы
+
+При обычном push в ветку `arena/**` workflow собирает все платформы и после успешных проверок публикует следующий релиз `vN`. Версия обновляется в `package.json`, `Cargo.toml`, `Cargo.lock` и `tauri.conf.json`. Служебный commit версии помечается `[skip ci]`, чтобы не запускать новый релиз рекурсивно. Ручной `workflow_dispatch` по-прежнему доступен для сборки без релиза или с явным `release_tag`.
+
 ## Клонирование репозитория
 
 ```bash
