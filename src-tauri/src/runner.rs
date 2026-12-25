@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use std::{
     env,
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command},
 };
@@ -83,8 +84,9 @@ fn custom_dir_argument(store: &Path) -> Option<OsString> {
     Some(argument)
 }
 
-/// Start the launcher from this file with the installed Java, or with the Java of the
-/// installed launcher itself, if there is one.
+/// Start the launcher from this file with the selected Java. `system` describes the installed
+/// launcher and is used for its executable copy; fallback callers pass that launcher's Java as
+/// `java_dir` explicitly.
 /// The caller must exit right away: a launcher update overwrites this file,
 /// which Windows forbids while the prestarter is running.
 /// Java is used directly from its existing `updates/jre-27…` folder; no second runtime is copied.
@@ -118,11 +120,9 @@ fn spawn_launcher_impl(
         let args: Vec<_> = env::args_os().skip(1).collect();
         // The checks keep the launcher copy in the game store, as the Windows start does.
         let copy = system.and_then(|_| copy_of_this_file(store_of_log(log)));
-        // The command names the Java of the launcher, if it is the one.
-        let java_exe = launcher_java(
-            java_dir,
-            system.filter(|_| copy.is_none() || ours_failed),
-        );
+        // The caller selects the runtime explicitly. `system` describes the installed launcher
+        // and its copy of this file; it must not silently replace the requested Java here.
+        let java_exe = java_executable_file(java_dir);
         let launcher_file = copy.clone().unwrap_or(current_exe);
         let started = start_launcher(&java_exe, &launcher_file, &args, log, ours_failed)
             .map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
@@ -137,10 +137,9 @@ fn spawn_launcher_impl(
     }
     #[cfg(not(test))]
     {
-        let java_exe = launcher_java(
-            java_dir,
-            system.filter(|_| !ours_failed),
-        );
+        // Keep production and the checks on the same selection rule: `java_dir` is the Java
+        // this start was asked to use. The caller chooses the launcher's Java for a fallback.
+        let java_exe = java_executable_file(java_dir);
         let current_exe = env::current_exe()?;
         // The copy of this file keeps the name of the launcher, e.g. `prestarter-own-Haswell.Test.exe`:
         // the launcher knows itself by it.
@@ -201,16 +200,6 @@ fn spawn_launcher_impl(
     return Ok(None);
 }
 
-/// The Java to start the launcher with: its own or the one of the installed launcher.
-/// Always use the existing runtime directly. In particular, do not copy it to `jre-own-*`:
-/// a second runtime is unnecessary and makes the launcher manage a folder it did not download.
-fn launcher_java(java_dir: &Path, system: Option<&LauncherJava>) -> PathBuf {
-    if let Some(system) = system {
-        return java_executable_file(&system.java_home);
-    }
-    java_executable_file(java_dir)
-}
-
 #[cfg(not(test))]
 fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path, ours_failed: bool) -> Result<Child> {
     let mut command = Command::new(java_exe);
@@ -226,8 +215,9 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
         command.arg(ARG_OUR_JAVA_FAILED);
     }
     command.arg("-jar").arg(launcher_file).args(args);
-    // A log that cannot be written must not stop the launch.
-    if let Ok(output) = File::create(log) {
+    // A log that cannot be written must not stop the launch. Append if rotation could not
+    // move an old file: truncating it then would lose the only remaining copy of its output.
+    if let Ok(output) = open_launcher_output(log) {
         if let Ok(errors) = output.try_clone() {
             command.stdout(output).stderr(errors);
         }
@@ -258,9 +248,16 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
         launcher_file.display(),
         args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     );
-    let _ = fs::write(log, line);
+    if let Ok(mut output) = open_launcher_output(log) {
+        let _ = output.write_all(line.as_bytes());
+    }
     // Nothing is started for real: the command is written into the log and the start counts as done.
     Ok(None)
+}
+
+/// Open the current output without truncating a file that rotation could not preserve.
+fn open_launcher_output(log: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).write(true).open(log)
 }
 
 /// The `bin` folder of a Java this prestarter installed in `updates`, e.g. `jre-27.0.1.1-winX64`.
@@ -285,25 +282,42 @@ pub fn our_java_folders(store: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Remove Java of this prestarter that is in use, or could not be used: its files first,
-/// then the rest. What is still locked goes the next time.
-/// Only Java with our own manifest is ever removed: the Java of an installed launcher stays.
+/// Remove Java of this prestarter that could not be used, but only when its manifest names
+/// this exact installation. A runtime without a manifest, or one belonging to another version,
+/// is left alone. If Windows keeps a file locked, the installation and manifest stay so the
+/// next start can retry instead of forgetting a runtime that is still there.
 pub fn remove_java_in_use(store: &Path, java_home: &Path) {
     #[cfg(test)]
     if !crate::config::may_touch(store) {
         return;
     }
+    // macOS archives keep the executable in Contents/Home; cleanup still names the Java root.
+    let java_root = if java_home.file_name().is_some_and(|name| name == "Home")
+        && java_home.parent().and_then(Path::file_name).is_some_and(|name| name == "Contents")
+    {
+        java_home.parent().and_then(Path::parent).unwrap_or(java_home)
+    } else {
+        java_home
+    };
     let ours = store.join("updates");
-    // Only a Java folder of this prestarter, lying in `updates`, is ever removed.
-    if !java_home.parent().is_some_and(|parent| parent == ours) {
+    // Only a Java folder of this prestarter, lying directly in `updates`, is ever removed.
+    if java_root.parent() != Some(ours.as_path()) {
         return;
     }
-    if !java_home.file_name().and_then(|name| name.to_str()).is_some_and(own_java_name) {
+    if !java_root.file_name().and_then(|name| name.to_str()).is_some_and(own_java_name) {
         return;
     }
-    let _ = fs::remove_file(store.join(OUR_JAVA_FILE));
-    let _ = fs::remove_dir_all(java_home.join("bin"));
-    let _ = fs::remove_dir_all(java_home);
+    // The name alone is not proof of ownership: a launcher may have installed its own Java in
+    // the same directory. `remembered` validates the manifest and derives the same Java root.
+    let Some(remembered) = crate::install::remembered(store) else {
+        return;
+    };
+    if remembered.java_home.as_path() != java_root {
+        return;
+    }
+    if fs::remove_dir_all(java_root).is_ok() || !java_root.exists() {
+        let _ = fs::remove_file(store.join(OUR_JAVA_FILE));
+    }
 }
 
 #[cfg(not(test))]
@@ -325,24 +339,54 @@ fn rotate_launcher_log(log: &Path) {
         return;
     }
     let previous = log.with_extension("previous.log");
-    if previous.exists() {
-        let mut number = 2;
-        let archive = loop {
-            let candidate = log.with_extension(format!("previous-{number}.log"));
-            if !candidate.exists() {
-                break candidate;
-            }
-            number += 1;
-        };
-        if fs::rename(&previous, &archive).is_err() && fs::copy(&previous, &archive).is_err() {
-            return;
+    let mut previous_is_free = !previous.exists();
+    if !previous_is_free {
+        let archive = first_free_previous_log(log);
+        previous_is_free = preserve_log(&previous, &archive) && !previous.exists();
+    }
+    if previous_is_free && preserve_log(log, &previous) {
+        return;
+    }
+    // If the old previous file is locked, or the current file cannot be renamed onto it,
+    // preserve the current output under a fresh numbered name. The launcher output is opened
+    // in append mode as a final safeguard, so a failed rotation never truncates it.
+    let archive = first_free_previous_log(log);
+    let _ = preserve_log(log, &archive);
+}
+
+fn first_free_previous_log(log: &Path) -> PathBuf {
+    let mut number = 2;
+    loop {
+        let candidate = log.with_extension(format!("previous-{number}.log"));
+        if !candidate.exists() {
+            return candidate;
         }
+        number += 1;
     }
-    // A copy is a fallback for a log that Windows will not let us rename. The next
-    // `File::create` may truncate the current file, but the previous output is already safe.
-    if fs::rename(log, &previous).is_err() {
-        let _ = fs::copy(log, &previous);
+}
+
+/// Move a log without overwriting an existing file. Windows can refuse a rename while the
+/// launcher still has the file open; a new-file copy is a safe fallback, but the source is
+/// removed only after the complete copy. If that removal fails, the copy is removed too so
+/// the next start retries instead of making duplicate archives.
+fn preserve_log(source: &Path, destination: &Path) -> bool {
+    if fs::rename(source, destination).is_ok() {
+        return true;
     }
+    if destination.exists() {
+        return false;
+    }
+    let copied = (|| -> std::io::Result<()> {
+        let mut input = File::open(source)?;
+        let mut output = OpenOptions::new().write(true).create_new(true).open(destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.flush()
+    })();
+    if copied.is_ok() && fs::remove_file(source).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(destination);
+    false
 }
 
 /// The game store that owns a launcher log. Logs are in `store/logs`; older callers and tests
@@ -700,6 +744,32 @@ mod tests {
     }
 
     #[test]
+    fn rotation_preserves_both_previous_and_current_output() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("prestarter-launcher.log");
+        let previous = root.join("prestarter-launcher.previous.log");
+        fs::write(&log, "current output").unwrap();
+        fs::write(&previous, "older output").unwrap();
+
+        rotate_launcher_log(&log);
+        assert_eq!(fs::read_to_string(root.join("prestarter-launcher.previous-2.log")).unwrap(), "older output");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "current output");
+        assert!(!log.exists());
+
+        // Even if a later rotation fails, opening for a new launch must not truncate the copy.
+        let mut output = open_launcher_output(&log).unwrap();
+        output.write_all(b"current output").unwrap();
+        drop(output);
+        let mut output = open_launcher_output(&log).unwrap();
+        output.write_all(b" and more").unwrap();
+        drop(output);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "current output and more");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn copies_a_complete_legacy_java_runtime_for_cleanup_tests() {
         let root = std::env::temp_dir().join(format!("prestarter-test-copy-java-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -734,8 +804,9 @@ mod tests {
     #[test]
     fn launches_the_existing_java_without_a_second_runtime() {
         let java = Path::new("store").join("updates").join("jre-27.0.1.1-winX64");
-        let executable = launcher_java(&java, None);
-        assert_eq!(executable, java_executable_file(&java));
+        let executable = java_executable_file(&java);
+        assert!(executable.starts_with(&java));
+        assert!(!executable.to_string_lossy().contains("jre-own"));
     }
 
     #[test]

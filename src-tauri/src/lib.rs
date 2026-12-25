@@ -116,7 +116,10 @@ fn prepare_and_launch(
     let _turn = one_at_a_time();
     let store = match store_dir() {
         Ok(store) => store,
-        Err(e) => return Err(anyhow::Error::msg(format!("{e:#}"))),
+        Err(e) => {
+            system::log_beside_this_file(&format!("{e:#}"));
+            return Err(anyhow::Error::msg(format!("{e:#}")));
+        }
     };
     system::prepare_logs(&store);
     // A start of a test without a scene: its own folder, nothing of a scene.
@@ -428,7 +431,10 @@ fn launch_only_installed_java(min_time: Duration, report: &dyn Fn(Step)) -> Resu
     let _turn = one_at_a_time();
     let store = match store_dir() {
         Ok(store) => store,
-        Err(e) => return Err(anyhow::Error::msg(format!("{e:#}"))),
+        Err(e) => {
+            system::log_beside_this_file(&format!("{e:#}"));
+            return Err(anyhow::Error::msg(format!("{e:#}")));
+        }
     };
     system::prepare_logs(&store);
     #[cfg(test)]
@@ -494,7 +500,7 @@ fn open_logs(app_handle: tauri::AppHandle) -> Result<(), String> {
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     app_handle
         .opener()
-        .open_path(logs.to_string_lossy(), None::<&str>)
+        .open_path(logs.to_string_lossy().into_owned(), None::<&str>)
         .map_err(|e| e.to_string())
 }
 

@@ -174,18 +174,31 @@ fn install_from(
     }
 
     let target = java_dir(store, manifest);
+    // A directory with the right name is not automatically ours. In particular, a launcher
+    // may have installed a runtime of the same version here without our manifest. Never move
+    // or replace such a directory: the previous manifest is the ownership record we have.
+    let owned_target = remembered(store).is_some_and(|old| old.java_home == target);
+    if target.exists() && !owned_target {
+        return Err(anyhow!(
+            "Cannot replace Java in {}: it was not installed by this prestarter",
+            target.display()
+        ));
+    }
     fs::write(root.join(UNFINISHED_FILE), b"")?;
     fs::create_dir_all(store.join("updates"))?;
     let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
-    remove_if_exists(&replaced)?;
-    if target.exists() {
-        // A folder cannot be renamed while a game is running from it. Java of another
-        // version that is in use stays where it is: the new one is installed beside it.
-        if let Err(e) = fs::rename(&target, &replaced) {
-            if !may_stay_in_use(store, &target) {
-                return Err(e).context(BUSY_REPLACE);
-            }
+    if replaced.exists() {
+        // A stale replacement may contain a runtime moved by an older version. Only an empty
+        // temporary directory is safe to discard; never delete a Java layout blindly.
+        if replaced.join("bin").exists() {
+            return Err(anyhow!("Cannot use the replacement folder {}; it contains Java", replaced.display()));
         }
+        remove_if_exists(&replaced)?;
+    }
+    if target.exists() {
+        // A folder cannot be renamed while a game is running from it. Leaving it untouched is
+        // safer than trying to install over it or deleting a runtime that another process uses.
+        fs::rename(&target, &replaced).map_err(|e| e.context(BUSY_REPLACE))?;
     }
     if let Err(e) = fs::rename(&root, &target) {
         let _ = fs::rename(&replaced, &target);
@@ -195,7 +208,13 @@ fn install_from(
     // Written last and atomically: only a complete installation is ever recorded.
     let pending = temp.join(CURRENT_FILE);
     fs::write(&pending, serde_json::to_string_pretty(manifest)?)?;
-    fs::rename(pending, store.join(CURRENT_FILE)).context(BUSY_MOVE)?;
+    if let Err(e) = fs::rename(pending, store.join(CURRENT_FILE)) {
+        // Do not leave a new runtime without its manifest while the old one is stranded in a
+        // replacement folder. Both are still ours to roll back; a failed rollback is harmless.
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::rename(&replaced, &target);
+        return Err(e).context(BUSY_MOVE);
+    }
 
     let java_home = find_java_home(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
     // The last step: from here on this Java counts as installed.
@@ -242,14 +261,18 @@ fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
 
 /// Unpacking folders left by a closed or crashed prestarter. Only one prestarter
 /// runs at a time, so none of them is in use. Java folders are never touched.
-/// Old versions of Java are removed too, as long as no game is still running from them.
+/// A replacement folder can contain a runtime moved by an older version; without a reliable
+/// ownership record its `bin` directory is preserved rather than guessed to be ours.
 pub fn remove_temp_folders(store: &Path) {
     #[cfg(test)]
     if !crate::config::may_touch(store) {
         return;
     }
-    for prefix in [TEMP_PREFIX, REPLACED_PREFIX] {
-        for entry in entries_starting_with(store, prefix) {
+    for entry in entries_starting_with(store, TEMP_PREFIX) {
+        let _ = fs::remove_dir_all(entry);
+    }
+    for entry in entries_starting_with(store, REPLACED_PREFIX) {
+        if !entry.join("bin").exists() {
             let _ = fs::remove_dir_all(entry);
         }
     }
@@ -474,6 +497,21 @@ mod tests {
     }
 
     #[test]
+    fn preserves_java_in_a_stale_replacement_folder() {
+        let (store, _alone) = temp_store("stale-replacement");
+        let replaced = store.join(format!("{REPLACED_PREFIX}99"));
+        fs::create_dir_all(replaced.join("bin")).unwrap();
+        fs::write(replaced.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" }), b"java").unwrap();
+        fs::create_dir_all(store.join(format!("{TEMP_PREFIX}99/unpacked"))).unwrap();
+
+        remove_temp_folders(&store);
+        assert!(replaced.join("bin").is_dir(), "an unowned Java layout is not guessed to be ours");
+        assert!(!store.join(format!("{TEMP_PREFIX}99")).exists());
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
     fn forgets_an_unfinished_download_when_asked() {
         let (store, _alone) = temp_store("fresh");
         let body = tar_gz(&java_path());
@@ -484,6 +522,25 @@ mod tests {
         // The server is not contacted here: the old partial file is simply gone first.
         let _ = install(&store, &["http://127.0.0.1:1"], &manifest, false, &mut |_, _| {}, &mut |_, _| {});
         assert!(!partial.exists());
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn preserves_a_stray_java_at_the_installation_target() {
+        let (store, _alone) = temp_store("stray-target");
+        let body = tar_gz(&java_path());
+        let offered = manifest(&body);
+        let target = java_dir(&store, &offered);
+        let executable = java_executable_file(&target);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"not ours").unwrap();
+        fs::write(target.join("keep-me"), b"launcher runtime").unwrap();
+
+        assert!(run(&store, body, &offered).is_err());
+        assert_eq!(fs::read(&executable).unwrap(), b"not ours");
+        assert_eq!(fs::read(target.join("keep-me")).unwrap(), b"launcher runtime");
+        assert!(!store.join(CURRENT_FILE).exists(), "a stray runtime is not adopted as our installation");
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }

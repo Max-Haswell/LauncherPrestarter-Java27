@@ -417,7 +417,7 @@ fn keeps_all_logs_and_previous_output_in_the_logs_folder() {
     s.start(false, false, false).unwrap();
     let previous = s.store.join("logs/prestarter-launcher.previous.log");
     assert!(previous.is_file(), "the preceding launcher output is kept");
-    assert!(fs::read_to_string(previous).unwrap().contains("jre-27"));
+    assert!(fs::read_to_string(&previous).unwrap().contains("jre-27"));
 
     s.start(false, false, false).unwrap();
     assert!(s.store.join("logs/prestarter-launcher.previous-2.log").is_file(), "older output is not overwritten");
@@ -541,9 +541,43 @@ fn failed_java_is_forgotten_and_its_folder_removed() {
     let expected = format!("Cannot start the launcher: Cannot start {}: Access is denied", s.program(&s.our_folder("27.0.1.1")));
     assert_eq!(error, expected);
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
+    assert!(!s.our_folder("27.0.1.1").exists(), "the failed direct runtime is removed as well");
     let copy_name = format!("jre-own-{}", std::process::id());
     assert!(!s.store.join(&copy_name).exists(), "no second runtime is created in the game folder");
     assert!(!s.store.join("updates").join(copy_name).exists(), "no second runtime is created in updates");
+}
+
+#[test]
+fn cleanup_preserves_java_without_our_manifest() {
+    let s = Scene::new("cleanup-without-manifest");
+    let stray = s.stray_java("27.0.1.1");
+    let target = stray.clone();
+    let store = s.store.clone();
+    pretend(move || crate::runner::remove_java_in_use(&store, &target));
+    assert!(stray.join("bin").is_dir(), "a runtime without our manifest is not ours to delete");
+    assert!(!s.store.join("prestarter-java27.json").exists());
+}
+
+#[test]
+fn cleanup_only_removes_the_java_named_by_our_manifest() {
+    let s = Scene::new("cleanup-manifest-owner");
+    let owned = s.our_java("27.0.0.1");
+    let other = s.our_java("27.0.1.1");
+
+    // The manifest names another version: the older runtime must survive, with its manifest.
+    let target = owned.clone();
+    let store = s.store.clone();
+    pretend(move || crate::runner::remove_java_in_use(&store, &target));
+    assert!(owned.join("bin").is_dir(), "a different Java version is not ours to delete");
+    assert!(s.store.join("prestarter-java27.json").is_file());
+
+    // The matching installation is removed and its manifest is forgotten as well.
+    let target = other.clone();
+    let store = s.store.clone();
+    pretend(move || crate::runner::remove_java_in_use(&store, &target));
+    assert!(!other.exists(), "the failed installation is removed");
+    assert!(owned.join("bin").is_dir(), "cleanup does not remove an older runtime either");
+    assert!(!s.store.join("prestarter-java27.json").exists());
 }
 
 #[test]

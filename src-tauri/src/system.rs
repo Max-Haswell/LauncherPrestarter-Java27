@@ -58,9 +58,25 @@ pub fn prepare_logs(store: &Path) {
 }
 
 fn move_legacy_log(source: &Path, destination: &Path) {
-    // In particular, do not copy over an open launcher log: if Windows refuses the rename,
-    // leave the original untouched and try again on the next start.
-    let _ = fs::rename(source, destination);
+    if fs::rename(source, destination).is_ok() {
+        return;
+    }
+    // Never overwrite an existing log. If Windows refuses the rename because the old log is
+    // open, a new-file copy still preserves its contents; remove the source only after that.
+    if destination.exists() {
+        return;
+    }
+    let copied = (|| -> std::io::Result<()> {
+        let mut input = File::open(source)?;
+        let mut output = OpenOptions::new().write(true).create_new(true).open(destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.flush()
+    })();
+    if copied.is_ok() && fs::remove_file(source).is_ok() {
+        return;
+    }
+    // If the source is still locked, do not leave a duplicate for the next migration pass.
+    let _ = fs::remove_file(destination);
 }
 
 /// `None` if another prestarter is already working. The returned file keeps the lock.
@@ -363,6 +379,9 @@ pub fn log(store: &Path, message: &str) {
     if !crate::config::may_touch(store) {
         return;
     }
+    // Logging is also an entry point used by checks and by early error paths. Migrate old
+    // files here as well, so those paths cannot leave reports beside the new log directory.
+    prepare_logs(store);
     let too_big = fs::metadata(log_dir(store).join(PRESTARTER_LOG)).is_ok_and(|m| m.len() > MAX_LOG_SIZE);
     append_line(store, PRESTARTER_LOG, too_big, message);
 }
@@ -370,7 +389,11 @@ pub fn log(store: &Path, message: &str) {
 /// The same in the `logs` folder of `prestarter-folder-cannot-be-used` beside this file, for the
 /// case that the folder of the game itself cannot be used: the reason is never lost.
 pub fn log_beside_this_file(message: &str) {
-    append_line(Path::new("prestarter-folder-cannot-be-used"), PRESTARTER_LOG, false, message);
+    let fallback = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| folder.join("prestarter-folder-cannot-be-used")))
+        .unwrap_or_else(|| Path::new("prestarter-folder-cannot-be-used").to_path_buf());
+    append_line(&fallback, PRESTARTER_LOG, false, message);
 }
 
 fn append_line(store: &Path, name: &str, too_big: bool, message: &str) {
