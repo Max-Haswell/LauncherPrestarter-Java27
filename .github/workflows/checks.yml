@@ -20,6 +20,8 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     env:
       PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27
       PRESTARTER_PUBLIC_KEY: ''
