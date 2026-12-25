@@ -197,7 +197,10 @@ fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'sta
         }
         forget_server();
     }
-    scene
+    // The lock is only for changing the pretend state, not for the whole test. Holding it here
+    // would deadlock `in_no_scene`, which takes the same lock while checking the state.
+    drop(scene);
+    never_holding()
 }
 
 /// The pretend server of a scene answers with this manifest and archive.
@@ -276,6 +279,12 @@ fn forget_server() {
 #[cfg(test)]
 pub fn pretend_system(system: &Path) {
     *read(&tested::SYSTEM) = Some(system.to_path_buf());
+}
+
+/// The folder of the installed launcher in the current pretend scene.
+#[cfg(test)]
+pub fn pretend_system_dir() -> Option<PathBuf> {
+    read(&tested::SYSTEM).clone()
 }
 
 /// A launcher installed on this computer that has a Java of its own, in the same scene.

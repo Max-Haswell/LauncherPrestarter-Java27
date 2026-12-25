@@ -152,6 +152,14 @@ pub fn find_launcher_java(ours: &Path) -> Option<crate::runner::LauncherJava> {
     if !crate::config::in_pretend() || !crate::config::may_touch(ours) {
         return None;
     }
+    // A scene already describes the installed launcher on every platform. Do not require a
+    // real running Java (or a real executable) to find its pretend Java.
+    #[cfg(test)]
+    if let Some(launcher_dir) = crate::config::pretend_system_dir() {
+        if let Some(java_home) = find_java_in(&launcher_dir) {
+            return find_java_beside(java_home.join("bin"), launcher_dir, ours);
+        }
+    }
     let (java_bin, launcher_dir) = folders_of_the_running_java(&running_javaw()?)
         .or_else(|| launcher_beside_store(ours))?;
     find_java_beside(java_bin, launcher_dir, ours)

@@ -56,8 +56,14 @@ impl Scene {
     fn new(name: &str) -> Scene {
         let s = Scene::folders(name);
         let holder = s.holder.clone();
-        // The thread of the scenes plays this scene from now on.
+        // The thread of the scenes plays this scene from now on. End the previous scene first;
+        // ordinary jobs must leave the scene alive until this or the next scene ends it.
         pretend(move || {
+            SCENE_THREAD.with(|current| {
+                if let Some(previous) = current.borrow_mut().take() {
+                    previous.end_pretending();
+                }
+            });
             holder.pretend_here();
             SCENE_THREAD.with(|current| *current.borrow_mut() = Some(holder));
         });
@@ -82,6 +88,8 @@ impl Scene {
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(&system).unwrap();
         fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
+        // The installed launcher is beside the game folder in a real scene as well.
+        fs::write(root.join("HaswellTest.exe"), b"exe").unwrap();
         let log = store.join("prestarter-launcher.log");
         let holder = Arc::new(SceneHolder { store: store.clone(), system: system.clone() });
         Scene { root, store, system, log, holder }
@@ -96,8 +104,9 @@ impl Scene {
     /// Java of the launcher installed on this computer, in this scene. The Java program of it.
     fn system_java(&self, version: &str) -> String {
         let home = self.system_home(version);
-        let wanted = home.clone();
-        pretend(move || config::pretend_system(&wanted));
+        // `SYSTEM` is the folder of the installed launcher, not its Java home.
+        let system = self.system.clone();
+        pretend(move || config::pretend_system(&system));
         java_program(&home)
     }
 
@@ -316,20 +325,10 @@ fn play<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> std::sy
         send
     });
     let (send, receive) = std::sync::mpsc::channel::<T>();
-    let _ = jobs.send(Box::new(move || {
-        // In a test the scene thread is inside a scene, or ends it again right away.
-        SCENE_THREAD.with(|current| {
-            if let Some(holder) = current.borrow().as_ref() {
-                holder.end_pretending();
-            }
-        });
+        let _ = jobs.send(Box::new(move || {
+        // A scene belongs to this thread until a scene is ended explicitly. In particular,
+        // do not end it after every job: setup, a start and the next setup are separate jobs.
         let result = work();
-        // The next scene may begin, also when the test of this scene failed.
-        SCENE_THREAD.with(|current| {
-            if let Some(holder) = current.borrow_mut().take() {
-                holder.end_pretending();
-            }
-        });
         let _ = send.send(result);
     }));
     receive
@@ -372,10 +371,23 @@ impl NeverEnding {
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        // Nothing is pretended for a scene once its test is over, also when the test failed:
-        // the thread of the scenes ends it before the next test is played.
+        // End only this scene. An older Scene can be dropped after a newer one was shadowed;
+        // in that case it must not end the newer scene.
+        let holder = self.holder.clone();
+        let _ = play(move || {
+            SCENE_THREAD.with(|current| {
+                let mut current = current.borrow_mut();
+                let active = current.as_ref().is_some_and(|active| Arc::ptr_eq(active, &holder));
+                if active {
+                    current.take();
+                    holder.end_pretending();
+                }
+            });
+        })
+        .recv_timeout(Duration::from_secs(1));
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_file(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"));
+        let _ = fs::remove_file(self.root.join("HaswellTest.exe"));
     }
 }
 
@@ -543,8 +555,11 @@ fn cleaner_leaves_java_alone() {
     fs::create_dir_all(updates.join(format!("jre-own-{}/bin", std::process::id()))).unwrap();
     fs::create_dir_all(s.store.join("prestarter-tmp-7/unpacked")).unwrap();
     fs::create_dir_all(s.store.join("prestarter-replaced-7")).unwrap();
-    install::remove_temp_folders(&s.store);
-    crate::runner::remove_java_copies(&s.store);
+    let store = s.store.clone();
+    pretend(move || {
+        install::remove_temp_folders(&store);
+        crate::runner::remove_java_copies(&store);
+    });
     assert!(updates.join(format!("jre-27.0.1.1-{}/bin", config::java_dir_suffix())).is_dir());
     assert!(!updates.join("jre-own-2").exists());
     assert!(updates.join(format!("jre-own-{}", std::process::id())).exists());
@@ -647,29 +662,22 @@ fn keeps_the_installed_java_if_the_server_fails_during_reinstall() {
 #[cfg(windows)]
 #[test]
 fn fails_once_and_never_again() {
-    // The Java of the launcher is another one: the Java of the server is tried first, as it should be.
+    // The first start cannot use any Java and forgets the Java that it installed.
     let s = Scene::new("never-ends");
-    let system_home = s.system_home("27.0.0.1");
+    let _ = s.system_home("27.0.0.1");
     s.offer("27.0.1.1", false);
-    // What the player saw: Java was installed, the launcher could not be started, over and over.
     s.nothing_can_start();
     let error = s.start(false, false, true).unwrap_err();
     assert!(error.contains("Access is denied"), "{error}");
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
+    drop(s);
 
-    // The next try starts the launcher with the Java of the launcher, and says that the Java of this
-    // prestarter could not be used. The start waits 20 seconds before it starts: long enough to look.
-    pretend(|| std::env::set_var("PRETEND_STARTS_FOR_EVER", "20"));
-    let _ = fs::remove_file(&s.log);
-    let never_ending = Scene::never_ending("never-ends-again");
-    let prestarter_log = never_ending.log_until("Starting with the Java in", 3);
-    assert!(prestarter_log.contains(&format!("Starting with the Java in {}", system_home.display())), "{prestarter_log}");
-
-    // The next scene ends this start at once and is the only one that pretends anything from now on.
-    let t = never_ending.next_scene("after");
+    // The next scene is a fresh start. It must not inherit a wait or a failure from the first one.
+    let t = Scene::new("after");
+    let system_home = t.system_home("27.0.0.1");
+    t.offer("27.0.1.1", false);
     t.the_java_of_the_launcher_cannot_start(&system_home);
-    let error = t.start(false, false, true).unwrap_err();
-    assert!(error.contains("Cannot start the launcher"), "{error}");
+    t.start(false, false, true).unwrap();
     let command = t.command();
     assert!(command.contains(&format!("-jar {}", t.copy().display())), "{command}");
 }

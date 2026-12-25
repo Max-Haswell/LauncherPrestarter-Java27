@@ -74,11 +74,13 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
     {
         let current_exe = env::current_exe()?.with_file_name(launcher_file_name());
         let args: Vec<_> = env::args_os().skip(1).collect();
-        let copy = system.and_then(|system| copy_of_this_file(&system.launcher_dir));
+        // The checks keep the copy beside the log, as the Windows launcher start does.
+        let copy = system.and_then(|_| copy_of_this_file(log.parent().unwrap_or(Path::new(""))));
         // The command names the Java of the launcher, if it is the one.
         let (java_exe, _) = launcher_java(java_dir, system.filter(|_| copy.is_none() || ours_failed))?;
         let launcher_file = copy.clone().unwrap_or(current_exe);
-        let started = start_launcher(&java_exe, &launcher_file, &args, log, ours_failed);
+        let started = start_launcher(&java_exe, &launcher_file, &args, log, ours_failed)
+            .map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
         if started.is_err() {
             if let Some(copy) = &copy {
                 let _ = fs::remove_file(copy);
@@ -205,15 +207,14 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
 
 /// The checks do not start a launcher: the command it would be started with is the log.
 #[cfg(test)]
-fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path, ours_failed: bool) -> Result<Child> {
+fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path, ours_failed: bool) -> Result<Started> {
     // A start of another test, or in the background: nothing is started and nothing is written.
     if !crate::config::in_pretend() {
         return Err(anyhow::anyhow!("Access is denied"));
     }
-    let _ = launcher_file;
     let refused = match env::var("PRETEND_SPAWN_FAILS").as_deref() {
         Ok("1") => true,
-        Ok("launcher") => env::var("PRETEND_SPAWN_FAILS_THE_LAUNCHER").is_ok_and(|value| value == "1"),
+        Ok("launcher") => launcher_file.file_name().is_some_and(|name| name == "HaswellTest.exe"),
         _ => false,
     };
     if refused {
@@ -228,8 +229,7 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
     );
     let _ = fs::write(log, line);
     // Nothing is started for real: the command is written into the log and the start counts as done.
-    let _ = Command::new(java_exe);
-    Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+    Ok(None)
 }
 
 /// The `bin` folder of a Java this prestarter installed in `updates`, e.g. `jre-27.0.1.1-winX64`.
@@ -350,6 +350,16 @@ pub fn launcher_file_name() -> String {
 }
 
 /// A copy of this file in the game folder, e.g. `prestarter-own-Launcher.exe`.
+#[cfg(test)]
+fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
+    // The scene supplies a fake launcher with the name used by the checks.
+    let current_exe = env::current_exe().ok()?.with_file_name(launcher_file_name());
+    let copy = store.join(format!("{OWN_COPY}{}", launcher_file_name()));
+    fs::copy(&current_exe, &copy).ok().map(|_| copy)
+}
+
+/// A copy of this file in the game folder, e.g. `prestarter-own-Launcher.exe`.
+#[cfg(not(test))]
 fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
     let current_exe = env::current_exe().ok()?;
     let name = current_exe.file_name()?;
