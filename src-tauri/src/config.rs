@@ -23,8 +23,17 @@ mod tested {
     pub static INTERRUPTED: Mutex<Option<String>> = Mutex::new(None);
 }
 
+/// The lock of the scenes. It is never held: a flag stands for it, so that no test can wait for it for ever.
 #[cfg(test)]
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+static SCENE_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn take_scene_lock() -> bool {
+    !SCENE_LOCKED.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
 
 #[cfg(test)]
 static SCENE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -70,6 +79,13 @@ pub fn in_pretend() -> bool {
 #[cfg(test)]
 pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()> {
     let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !take_scene_lock() {
+        // A scene waits for nothing in a test. Without a scene nothing is done at all,
+        // so a test that forgot to end its scene cannot stop the others for ever.
+        drop(scene);
+        let _ = (store, system);
+        return std::mem::forget(std::sync::Mutex::new(()));
+    }
     REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
     *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
     *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
@@ -106,6 +122,10 @@ pub fn pretend_no_launcher_beside_real_server() -> std::sync::MutexGuard<'static
 #[cfg(test)]
 fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'static, ()> {
     let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !take_scene_lock() {
+        drop(scene);
+        return std::mem::forget(std::sync::Mutex::new(()));
+    }
     REAL_SERVER.store(real_server, std::sync::atomic::Ordering::SeqCst);
     // Nobody has a scene any more: folders of its own are used, and nothing is started for real.
     *tested::ALONE.lock().unwrap() = Some(std::thread::current().id());
@@ -168,11 +188,13 @@ pub fn pretend_interrupted() -> Option<String> {
 /// so nothing else on this computer is ever touched or looked at.
 #[cfg(test)]
 pub fn pretend_folder_of_its_own(store: &Path) {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
 }
 
 #[cfg(test)]
 pub fn pretend_folder_of_its_own_end() {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     *tested::STORE.lock().unwrap() = None;
 }
 
@@ -235,6 +257,7 @@ pub fn pretend_end() {
         *tested::SYSTEM_OURS.lock().unwrap() = None;
         *tested::URLS.lock().unwrap() = Vec::new();
         SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
+        SCENE_LOCKED.store(false, std::sync::atomic::Ordering::SeqCst);
         drop(thread);
         forget_server();
         std::env::remove_var("PRETEND_SPAWN_FAILS");

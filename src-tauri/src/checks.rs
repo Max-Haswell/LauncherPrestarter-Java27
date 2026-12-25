@@ -46,7 +46,16 @@ fn make_java(dir: &Path, version: &str) {
 
 impl Scene {
     fn new(name: &str) -> Scene {
-        let root = std::env::temp_dir().join(format!("prestarter-check-{name}-{}", std::process::id()));
+        // TLS of the download, set up as the real program does: a build without it must fail here.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // Never the real folder of this computer, whatever the temporary folder of this computer is.
+        let real = config::real_store_dir().unwrap_or_default();
+        let base = if std::env::temp_dir() == real {
+            real.join("checks")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("prestarter-check-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let (store, system) = (root.join("store"), root.join("system"));
         fs::create_dir_all(&store).unwrap();
