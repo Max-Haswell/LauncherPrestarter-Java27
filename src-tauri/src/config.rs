@@ -85,15 +85,19 @@ pub fn in_pretend() -> bool {
 /// No two scenes at a time: the other tests wait for the lock the scene holds.
 #[cfg(test)]
 pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()> {
+    eprintln!("  .. scene: lock");
     let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    eprintln!("  .. scene: locked");
     if !take_scene_lock() {
         // A scene waits for nothing in a test. Without a scene nothing is done at all,
         // so a test that forgot to end its scene cannot stop the others for ever.
         drop(scene);
         let _ = (store, system);
+        eprintln!("  .. scene: another scene holds it");
         return never_holding();
     }
     REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
+    eprintln!("  .. scene: own folders");
     *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
     *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
     *tested::SYSTEM.lock().unwrap() = Some(system.to_path_buf());

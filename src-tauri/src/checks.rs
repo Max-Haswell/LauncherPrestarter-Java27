@@ -104,7 +104,9 @@ impl Scene {
 
     fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
         let _ = &self.guard;
+        eprintln!("start: preparing");
         let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {});
+        eprintln!("start: done");
         result.map_err(|e| format!("{e:#}"))
     }
 
@@ -260,14 +262,19 @@ fn falls_back_to_the_java_of_the_launcher() {
 
 #[test]
 fn explains_why_nothing_worked() {
+    eprintln!("scene: offline");
     let s = Scene::new("offline");
+    eprintln!("scene: offline made");
     let error = s.start(false, false, true).unwrap_err();
+    eprintln!("scene: offline error: {error}");
     assert!(error.contains("Request failed") && error.contains("Cannot use the folder"), "{error}");
     assert!(s.prestarter_log().contains("Request failed"), "the log has the reason");
+    eprintln!("scene: damaged");
     let s = Scene::new("damaged");
     s.offer("27.0.1.1", true);
     let error = s.start(false, false, true).unwrap_err();
     assert!(error.contains("Checksum mismatch"), "{error}");
+    eprintln!("scene: damaged done");
 }
 
 #[test]

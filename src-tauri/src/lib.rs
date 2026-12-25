@@ -145,6 +145,14 @@ fn one_at_a_time() -> Option<std::sync::MutexGuard<'static, ()>> {
     Some(TURN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Prints where the start is in the checks: a test that does not end shows its last line.
+fn trace(line: &str) {
+    #[cfg(test)]
+    eprintln!("  .. {line}");
+    #[cfg(not(test))]
+    let _ = line;
+}
+
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
 pub(crate) fn update_and_spawn(
     store: &Path,
@@ -154,9 +162,11 @@ pub(crate) fn update_and_spawn(
     min_time: Duration,
     report: &dyn Fn(Step),
 ) -> Result<()> {
+    trace("attached");
     let started = Instant::now();
     let _ = report;
     check_launcher_attached()?;
+    trace("checked");
     install::remove_temp_folders(store);
     remove_java_copies(store);
     let current = install::installed(store);
@@ -174,6 +184,7 @@ pub(crate) fn update_and_spawn(
         return launch_with_system_java(store, system, true, started, min_time, report);
     }
 
+    trace("manifest of the launcher asked");
     let mut urls = java_urls();
     if let (None, Some(system)) = (&current, &system) {
         // Asking the server must not delay this start for long.
@@ -186,6 +197,7 @@ pub(crate) fn update_and_spawn(
 
     // With Java already installed a slow server must not delay the start for long.
     let timeout = Duration::from_secs(if current.is_some() { 5 } else { 20 });
+    trace("manifest asked");
     let update = fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY).and_then(|(manifest, server)| {
         // Download from the server that answered first.
         urls.rotate_left(server);
@@ -204,6 +216,7 @@ pub(crate) fn update_and_spawn(
         }
     });
 
+    trace("manifest answered");
     // If the update is impossible, the Java we already have is better than nothing.
     // Whatever goes wrong, the Java we already have is better than nothing, and so is the
     // Java of an installed launcher: the player never has to delete anything.
