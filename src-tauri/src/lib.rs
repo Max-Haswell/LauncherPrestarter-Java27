@@ -129,7 +129,11 @@ fn prepare_and_launch(
         // The folder may not be there at all: the same reason, in the words of the game folder.
         system::log_beside_this_file(&format!("{e:#}"));
         let _ = (&context, &e);
-        return Err(anyhow::Error::msg(format!("{context}: {e:#}")));
+        // A launcher start already has a precise reason and path. Adding the folder here would
+        // hide that reason from the player and from the checks; update errors keep the context.
+        if !e.chain().any(|cause| cause.to_string() == NOT_STARTED) {
+            return Err(anyhow::Error::msg(format!("{context}: {e:#}")));
+        }
     }
     result
 }
@@ -190,25 +194,47 @@ pub(crate) fn update_and_spawn(
 
     trace("manifest of the launcher asked");
     let mut urls = java_urls();
-    if let (None, Some(system)) = (&current, &system) {
-        // Asking the server must not delay this start for long. An unreachable server is a
-        // reason to use the launcher's Java; a different offered Java is not: it must still
-        // be installed (or its failure must be reported) before falling back.
-        let offer = fetch_manifest(&urls, &platform(), Duration::from_secs(2), PUBLIC_KEY);
-        if offer.is_err() {
-            system::log(store, &format!("The Java in {} is not the one of the server", system.java_home.display()));
-            return launch_with_system_java(store, system, ours_failed, started, min_time, report);
+    // With Java already installed a slow server must not delay the start for long.
+    let timeout = Duration::from_secs(if current.is_some() { 5 } else { 2 });
+    // Ask once when a launcher Java is available. Besides avoiding a duplicate request, this
+    // lets us use its Java when it already is the offered one and our installed Java is older.
+    let mut preliminary = None;
+    if let Some(system) = &system {
+        match fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY) {
+            Ok((manifest, server)) => {
+                let current_is_offer = current.as_ref().is_some_and(|java| java.manifest.version == manifest.version);
+                if current.is_some() && !current_is_offer && system::same_java(&system.java_home, &manifest) {
+                    system::log(store, &format!("The Java in {} is already the one of the server", system.java_home.display()));
+                    return launch_with_system_java(store, system, ours_failed, started, min_time, report);
+                }
+                preliminary = Some(Ok((manifest, server)));
+            }
+            Err(error) => {
+                if current.is_none() {
+                    // An unreachable server is a reason to use the launcher's Java. A different
+                    // offered Java is not: it must be installed (or its failure reported) first.
+                    system::log(store, &format!("The Java in {} is not the one of the server", system.java_home.display()));
+                    return launch_with_system_java(store, system, ours_failed, started, min_time, report);
+                }
+                preliminary = Some(Err(error));
+            }
         }
     }
 
-    // With Java already installed a slow server must not delay the start for long.
-    let timeout = Duration::from_secs(if current.is_some() { 5 } else { 20 });
     trace("manifest asked");
-    let update = fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY).and_then(|(manifest, server)| {
+    let fetched = match preliminary {
+        Some(result) => result,
+        None => fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY),
+    };
+    let update = fetched.and_then(|(manifest, server)| {
         // Download from the server that answered first.
         urls.rotate_left(server);
         match install::installed(store) {
-            Some(java) if !reinstall && java.manifest.sha256.eq_ignore_ascii_case(&manifest.sha256) => {
+            Some(java)
+                if !reinstall
+                    && java.manifest.version == manifest.version
+                    && java.manifest.sha256.eq_ignore_ascii_case(&manifest.sha256) =>
+            {
                 Ok(java)
             }
             _ => install::install(
@@ -260,8 +286,14 @@ pub(crate) fn update_and_spawn(
             runner::remove_java_in_use(store, &java.java_home);
             if let Some(system) = &system {
                 system::log(store, &format!("{e:#}. Trying the Java in {}", system.java_home.display()));
-                return launch_with_system_java(store, system, true, started, min_time, report);
+                if let Err(fallback) = launch_with_system_java(store, system, true, started, min_time, report) {
+                    system::log(store, &format!("The fallback also failed: {fallback:#}"));
+                } else {
+                    return Ok(());
+                }
             }
+            // Keep the error of the Java that was actually tried first. If the fallback failed
+            // too, its path must not hide the more useful original reason.
             Err(e.context(NOT_STARTED))
         }
     }

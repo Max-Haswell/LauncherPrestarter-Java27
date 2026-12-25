@@ -410,22 +410,6 @@ pub fn remove_java_copies(store: &Path) {
     for name in old_java_copies(&names, &own, |pid| !pretend && process_running(pid)) {
         let _ = fs::remove_dir_all(store.join("updates").join(name));
     }
-    // Java of this prestarter that could not be removed before, because a game still ran from it.
-    if store.join(OUR_JAVA_FILE).exists() {
-        return;
-    }
-    let mut kept: Vec<PathBuf> = Vec::new();
-    for folder in our_java_folders(store) {
-        if !pretend || folder.file_name().and_then(|name| name.to_str()).is_some_and(own_java_name) {
-            if fs::remove_dir_all(&folder).is_err() {
-                kept.push(folder);
-            }
-        }
-    }
-    kept.reverse();
-    for folder in kept {
-        let _ = fs::remove_dir_all(&folder);
-    }
 }
 
 #[cfg(windows)]

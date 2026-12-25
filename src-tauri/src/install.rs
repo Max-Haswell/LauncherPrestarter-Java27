@@ -98,6 +98,9 @@ pub fn install(
     on_extract: &mut Progress,
 ) -> Result<Installed> {
     fs::create_dir_all(store)?;
+    // Remember the previous installation before the new manifest is written. A stray Java
+    // folder without this manifest is not ours and must never be removed here.
+    let previous = installed(store);
     let archive = partial_file(store, manifest);
     if !allow_pending {
         // Never a file of this computer in the checks: only a folder of their own.
@@ -117,11 +120,29 @@ pub fn install(
 
     let result = install_from(store, &temp, base_urls, manifest, allow_pending, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
-    if result.is_ok() {
-        let _ = fs::remove_file(&archive);
-        cleanup(store);
+    match result {
+        Ok(installed) => {
+            let _ = fs::remove_file(&archive);
+            let _ = fs::remove_dir_all(store.join(format!("{REPLACED_PREFIX}{}", std::process::id())));
+            cleanup(store);
+            // A newer build replaces only Java that this prestarter installed itself. If the
+            // old folder is still in use, removal fails and it is left for the next cleanup.
+            if let Some(previous) = previous {
+                if previous.java_home != installed.java_home {
+                    let _ = fs::remove_dir_all(previous.java_home);
+                }
+            }
+            Ok(installed)
+        }
+        Err(error) => {
+            // A fresh download is not resumable: do not leave an empty or damaged `.part`
+            // file behind when the server could not be reached.
+            if !allow_pending {
+                let _ = fs::remove_file(&archive);
+            }
+            Err(error)
+        }
     }
-    result
 }
 
 fn install_from(
@@ -532,8 +553,10 @@ mod tests {
         // The same version again: the old one is replaced, there is nothing else to run from.
         let same = manifest_of("27.0.1.1+2", &body);
         run(&store, body.clone(), &same).unwrap();
-        assert!(!store.join("updates").join("jre-27.0.1.1-winX64").exists());
-        assert!(store.join("updates").join("jre-27.0.1.1+2-winX64").join("bin").join("javaw.exe").is_file());
+        // Build metadata does not change the folder name: the same version is replaced in place.
+        assert!(store.join("updates").join("jre-27.0.1.1-winX64").join("bin").join("javaw.exe").is_file());
+        assert!(!store.join("updates").join("jre-27.0.1.1+2-winX64").exists());
+        assert_eq!(installed(&store).unwrap().manifest.version, "27.0.1.1+2");
         let leftovers: Vec<_> = fs::read_dir(&store)
             .unwrap()
             .flatten()

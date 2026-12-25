@@ -244,13 +244,14 @@ fn running_java_home() -> Option<std::path::PathBuf> {
 fn find_java_beside(java_bin: std::path::PathBuf, launcher_dir: std::path::PathBuf, ours: &Path) -> Option<crate::runner::LauncherJava> {
     let launcher_dir = launcher_dir.canonicalize().unwrap_or(launcher_dir);
     let java_home = java_bin.parent().map(Path::to_path_buf)?;
-    // Canonicalize both sides: on Windows `canonicalize` may add the `\\?\\` prefix.
-    let java_home = java_home.canonicalize().unwrap_or(java_home);
-    let ours = ours.canonicalize().unwrap_or(ours.to_path_buf());
+    // Canonicalize both sides for the comparison: on Windows `canonicalize` may add the
+    // `\\?\\` prefix. Keep the original path for the command line and for the caller.
+    let comparable_java_home = java_home.canonicalize().unwrap_or_else(|_| java_home.clone());
+    let comparable_ours = ours.canonicalize().unwrap_or_else(|_| ours.to_path_buf());
     // Only Java in the very same store is our own installation. A parent folder of the
     // store is not the store, and must not hide the launcher's Java.
-    let own_updates = ours.join("updates");
-    (!java_home.starts_with(&own_updates)).then_some(crate::runner::LauncherJava { java_home, launcher_dir })
+    let own_updates = comparable_ours.join("updates");
+    (!comparable_java_home.starts_with(&own_updates)).then_some(crate::runner::LauncherJava { java_home, launcher_dir })
 }
 
 /// `JAVA_VERSION="27.0.1.1"` → `Some("27.0.1.1")` in the `release` file of a Java.
