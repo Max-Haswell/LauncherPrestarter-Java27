@@ -149,7 +149,7 @@ pub fn download_file(
 ) -> Result<()> {
     #[cfg(test)]
     {
-        let _ = (base_urls, progress);
+        let _ = base_urls;
         let archive = pretend::OFFER
             .lock()
             .unwrap()

@@ -38,7 +38,7 @@ struct Scene {
     store: PathBuf,
     system: PathBuf,
     log: PathBuf,
-    _guard: std::sync::MutexGuard<'static, ()>,
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 fn make_java(dir: &Path, version: &str) {
@@ -51,25 +51,25 @@ use crate::download::pretend as server;
 
 impl Scene {
     fn new(name: &str) -> Scene {
-        let mut guard = MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("prestarter-check-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let (store, system) = (root.join("store"), root.join("system"));
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(&system).unwrap();
         fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
-        config::pretend(&store, &system, &mut guard);
+        config::pretend(&store, &system);
         std::env::remove_var("PRETEND_SPAWN_FAILS");
         std::env::remove_var("PRETEND_STARTS_FOR_EVER");
         system::pretend_no_free_space(std::thread::current().id());
         *server::OFFER.lock().unwrap() = None;
         *server::REQUESTS.lock().unwrap() = 0;
         *server::INTERRUPTED.lock().unwrap() = None;
-        *config::tested::SYSTEM.lock().unwrap() = Some(system.clone());
+        config::pretend_system(&system);
         config::pretend_urls(&["https://java.test/java27"]);
         system::BOXES.lock().unwrap().clear();
         let log = store.join("prestarter-launcher.log");
-        Scene { root, store, system, log, _guard: guard }
+        Scene { root, store, system, log, _guard: Some(guard) }
     }
 
     /// Java of the launcher installed on this computer.
@@ -118,11 +118,6 @@ impl Scene {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// The launcher could not be started when its Java had this in its path: "javaw.exe" on Windows.
-    fn refuse_starting(&self, java_of_the_launcher: Option<&Path>) {
-        config::refuse_starting(java_of_the_launcher);
-    }
-
     fn prestarter_log(&self) -> String {
         fs::read_to_string(self.store.join("prestarter.log")).unwrap_or_default()
     }
@@ -131,7 +126,7 @@ impl Scene {
     fn other_system_java(&self, version: &str) -> PathBuf {
         let home = self.root.join("system2").join("updates").join(format!("jre-{version}-winX64"));
         make_java(&home, version);
-        *config::tested::SYSTEM.lock().unwrap() = Some(self.root.join("system2"));
+        config::pretend_system(&self.root.join("system2"));
         home
     }
 

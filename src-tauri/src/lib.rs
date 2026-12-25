@@ -31,6 +31,8 @@ const NOT_STARTED: &str = "Cannot start the launcher";
 
 #[tauri::command]
 fn start_download(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, use_system: Option<bool>) -> Result<(), String> {
+    #[cfg(not(test))]
+    let use_system = use_system.unwrap_or(true);
     if BUSY.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -72,7 +74,7 @@ enum Step {
 fn prepare_and_launch(
     reinstall: bool,
     fresh: bool,
-    #[allow(unused_variables)] use_system: bool,
+    use_system: bool,
     min_time: Duration,
     report: &dyn Fn(Step),
 ) -> Result<()> {
@@ -82,7 +84,7 @@ fn prepare_and_launch(
         // The folder may not exist yet, or cannot be used: say so.
         let context = format!("Cannot use the folder {}", store.display());
         system::log(&store, &format!("{e:#}"));
-        return Err(e.context(context));
+        return Err(anyhow::Error::msg(format!("{context}: {e:#}")));
     }
     result
 }

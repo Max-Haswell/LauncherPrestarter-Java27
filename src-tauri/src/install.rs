@@ -313,7 +313,7 @@ mod tests {
     }
 
     fn run(store: &Path, body: Vec<u8>, manifest: &Manifest) -> Result<Installed> {
-        install(store, &[&serve(body)], manifest, &mut |_, _| {}, &mut |_, _| {})
+        install(store, &[&serve(body)], manifest, true, &mut |_, _| {}, &mut |_, _| {})
     }
 
     #[test]
@@ -382,7 +382,7 @@ mod tests {
         let body = tar_gz(java_path());
         let manifest = manifest(&body);
         let mirror = serve(body);
-        install(&store, &["http://127.0.0.1:1", &mirror], &manifest, &mut |_, _| {}, &mut |_, _| {})
+        install(&store, &["http://127.0.0.1:1", &mirror], &manifest, true, &mut |_, _| {}, &mut |_, _| {})
             .unwrap();
         fs::remove_dir_all(store).unwrap();
     }

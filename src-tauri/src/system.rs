@@ -71,6 +71,11 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     {
         return None;
     }
+    // The real answer would depend on this computer: only the tests of the disk itself need it.
+    #[cfg(test)]
+    if crate::config::in_pretend_or_alone() && std::env::var_os("PRETEND_REAL_FREE_SPACE").is_none() {
+        return None;
+    }
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0;
     // SAFETY: the path is null-terminated and `free` outlives the call; unused outputs may be null.
@@ -263,7 +268,7 @@ fn format_utc(seconds: u64) -> String {
 #[cfg(windows)]
 pub fn message_box(text: &str) {
     #[cfg(test)]
-    if crate::config::in_pretend() {
+    if crate::config::in_pretend_or_alone() {
         BOXES.lock().unwrap().push(text.to_string());
         return;
     }
@@ -282,7 +287,7 @@ pub fn message_box(text: &str) {
 #[cfg(not(windows))]
 pub fn message_box(text: &str) {
     #[cfg(test)]
-    if crate::config::in_pretend() {
+    if crate::config::in_pretend_or_alone() {
         BOXES.lock().unwrap().push(text.to_string());
         return;
     }
@@ -293,6 +298,8 @@ pub fn message_box(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::path::PathBuf;
 
     #[test]
     fn formats_dates() {
@@ -303,6 +310,10 @@ mod tests {
 
     #[test]
     fn reports_a_full_disk() {
+        std::env::set_var("PRETEND_REAL_FREE_SPACE", "1");
+        #[cfg(windows)]
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|free| free > 0));
+        std::env::remove_var("PRETEND_REAL_FREE_SPACE");
         assert!(check_free_space(None, u64::MAX).is_ok());
         assert!(check_free_space(Some(10), 10).is_ok());
         assert!(check_free_space(Some(9), 10).is_err());
