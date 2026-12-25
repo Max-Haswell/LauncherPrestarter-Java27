@@ -1,6 +1,6 @@
 name: Checks
 
-# The runner cannot reach Azure blob storage, so the results are pushed back to the branch.
+# The runner cannot reach Azure blob storage, so the results are sent to the repository itself.
 on:
   workflow_dispatch:
     inputs:
@@ -21,13 +21,13 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
+      contents: read
+      issues: write
     env:
       PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27
       PRESTARTER_PUBLIC_KEY: ''
       CARGO_TERM_COLOR: never
       RUSTFLAGS: --cap-lints=allow
-      RESULT_DIR: check-results/${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,31 +54,36 @@ jobs:
       - name: Rust tests
         shell: bash
         run: |
-          mkdir -p "$RESULT_DIR"
-          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture > "$RESULT_DIR/test.txt" 2>&1
-          echo "exit=$?" >> "$RESULT_DIR/test.txt"
+          mkdir -p out
+          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture > out/test.txt 2>&1
+          echo "exit=$?" >> out/test.txt
 
       - name: Frontend checks
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          mkdir -p "$RESULT_DIR"
+          mkdir -p out
           {
             npm install --global yarn && yarn install --frozen-lockfile && yarn check:types && yarn build
             echo "exit=$?"
-          } > "$RESULT_DIR/frontend.txt" 2>&1
+          } > out/frontend.txt 2>&1
 
-      - name: Push the results
+      - name: Send the results
         if: always()
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p "$RESULT_DIR"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f "$RESULT_DIR"
-          git commit -qm "[CI] Check results for ${{ matrix.target }}" || true
-          for i in 1 2 3 4 5; do
-            git pull --rebase -q origin "${{ inputs.ref }}" && git push -q origin "HEAD:${{ inputs.ref }}" && exit 0
-            sleep 3
-          done
-          exit 1
+          files=$(ls out/*.txt 2>/dev/null || true)
+          body=$(mktemp)
+          {
+            echo "Checks $TARGET, run ${{ github.run_id }}"
+            for f in $files; do
+              echo; echo "### $f"
+              echo '```'
+              tail -c 30000 "$f"
+              echo '```'
+            done
+          } > "$body"
+          gh issue create -R "$GITHUB_REPOSITORY" -t "check $TARGET ${{ github.run_id }}" -F "$body" || true
