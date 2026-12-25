@@ -35,6 +35,13 @@ fn take_scene_lock() -> bool {
     !SCENE_LOCKED.swap(true, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// A lock guard that never holds the lock of the scenes: handed out when a scene cannot begin.
+#[cfg(test)]
+fn never_holding() -> std::sync::MutexGuard<'static, ()> {
+    let spare: &'static std::sync::Mutex<()> = Box::leak(Box::new(std::sync::Mutex::new(())));
+    spare.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 static SCENE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -84,7 +91,7 @@ pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()
         // so a test that forgot to end its scene cannot stop the others for ever.
         drop(scene);
         let _ = (store, system);
-        return std::mem::forget(std::sync::Mutex::new(()));
+        return never_holding();
     }
     REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
     *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
@@ -124,7 +131,7 @@ fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'sta
     let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !take_scene_lock() {
         drop(scene);
-        return std::mem::forget(std::sync::Mutex::new(()));
+        return never_holding();
     }
     REAL_SERVER.store(real_server, std::sync::atomic::Ordering::SeqCst);
     // Nobody has a scene any more: folders of its own are used, and nothing is started for real.
