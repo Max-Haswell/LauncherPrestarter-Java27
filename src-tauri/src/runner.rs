@@ -745,6 +745,7 @@ mod tests {
 
     #[test]
     fn rotation_preserves_both_previous_and_current_output() {
+        let _alone = crate::config::pretend_no_launcher();
         let root = std::env::temp_dir().join(format!("prestarter-test-rotate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();

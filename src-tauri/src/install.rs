@@ -198,7 +198,7 @@ fn install_from(
     if target.exists() {
         // A folder cannot be renamed while a game is running from it. Leaving it untouched is
         // safer than trying to install over it or deleting a runtime that another process uses.
-        fs::rename(&target, &replaced).map_err(|e| e.context(BUSY_REPLACE))?;
+        fs::rename(&target, &replaced).context(BUSY_REPLACE)?;
     }
     if let Err(e) = fs::rename(&root, &target) {
         let _ = fs::rename(&replaced, &target);
