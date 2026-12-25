@@ -358,8 +358,9 @@ fn fails_once_and_never_again() {
     let _ = fs::remove_file(&s.log);
     let (done, started) = std::sync::mpsc::channel();
     let never_ending = std::thread::spawn(move || {
+        let result = prepare_and_launch(false, false, true, Duration::ZERO, &|_| {});
         let _ = done.send(());
-        let _ = prepare_and_launch(false, false, true, Duration::ZERO, &|_| {});
+        result
     });
     started.recv_timeout(Duration::from_secs(5)).unwrap();
     let until = Instant::now() + Duration::from_secs(3);
@@ -381,6 +382,7 @@ fn fails_once_and_never_again() {
     std::env::remove_var("PRETEND_STARTS_FOR_EVER");
     let command = t.command();
     assert!(command.contains(&format!("-jar {}", t.copy().display())), "{command}");
+    assert!(never_ending.join().unwrap().is_ok(), "the launcher started");
 }
 
 #[cfg(windows)]
