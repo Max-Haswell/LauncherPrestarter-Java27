@@ -167,11 +167,9 @@ impl Scene {
         home
     }
 
-    /// The Java of the installed launcher is the one that cannot start the launcher; the Java of
-    /// ours can, or nothing at all can.
-    fn the_java_of_the_launcher_cannot_start(&self, system_home: &Path) {
-        let home = system_home.to_path_buf();
-        pretend(move || config::refuse_starting(Some(&home)));
+    /// Our Java cannot start the launcher; the Java of the installed launcher can.
+    fn the_java_of_ours_cannot_start(&self) {
+        pretend(|| std::env::set_var("PRETEND_SPAWN_FAILS", "ours"));
     }
 
     /// Nothing can start the launcher.
@@ -291,7 +289,7 @@ impl SceneHolder {
         // What comes back never holds anything: the pretend folders belong to this thread alone.
         let _guard = config::pretend(&self.store, &self.system);
         assert!(config::in_pretend(), "another scene was not ended before this one");
-        config::refuse_starting(None);
+        // A new scene starts allowed; individual tests opt into a refused start.
         system::pretend_no_free_space(std::thread::current().id());
         config::pretend_system(&self.system);
         config::pretend_urls(&[&config::pretend_address()]);
@@ -325,7 +323,7 @@ fn play<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> std::sy
         send
     });
     let (send, receive) = std::sync::mpsc::channel::<T>();
-        let _ = jobs.send(Box::new(move || {
+    let _ = jobs.send(Box::new(move || {
         // A scene belongs to this thread until a scene is ended explicitly. In particular,
         // do not end it after every job: setup, a start and the next setup are separate jobs.
         let result = work();
@@ -511,7 +509,7 @@ fn falls_back_to_the_java_of_the_launcher() {
     // launcher, and the game is started with the Java of the launcher instead.
     let system_home = s.system_java("27.0.0.1");
     s.offer("27.0.1.1", false);
-    s.the_start_is_denied();
+    s.the_java_of_ours_cannot_start();
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"));
     assert!(s.command().starts_with(&system_home), "{}", s.command());
@@ -674,9 +672,9 @@ fn fails_once_and_never_again() {
 
     // The next scene is a fresh start. It must not inherit a wait or a failure from the first one.
     let t = Scene::new("after");
-    let system_home = t.system_home("27.0.0.1");
+    let _ = t.system_home("27.0.0.1");
     t.offer("27.0.1.1", false);
-    t.the_java_of_the_launcher_cannot_start(&system_home);
+    t.the_java_of_ours_cannot_start();
     t.start(false, false, true).unwrap();
     let command = t.command();
     assert!(command.contains(&format!("-jar {}", t.copy().display())), "{command}");
@@ -688,10 +686,10 @@ fn failed_java_is_forgotten_and_the_launcher_still_starts() {
     let s = Scene::new("fallback-nostart");
     // The Java of the launcher is another one, and the server offers a third: that one is installed,
     // cannot start the launcher, and the game starts with the Java of the launcher.
-    let system_home = s.system_home("27.0.0.1");
+    let _ = s.system_home("27.0.0.1");
     s.offer("27.0.1.1", false);
     // Java of ours cannot start the launcher; the Java of the launcher can.
-    s.the_java_of_the_launcher_cannot_start(&system_home);
+    s.the_java_of_ours_cannot_start();
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"));
     assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());

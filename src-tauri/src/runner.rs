@@ -214,6 +214,7 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
     }
     let refused = match env::var("PRETEND_SPAWN_FAILS").as_deref() {
         Ok("1") => true,
+        Ok("ours") => !ours_failed,
         Ok("launcher") => launcher_file.file_name().is_some_and(|name| name == "HaswellTest.exe"),
         _ => false,
     };

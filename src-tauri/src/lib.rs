@@ -224,9 +224,9 @@ pub(crate) fn update_and_spawn(
     // If the update is impossible, the Java we already have is better than nothing.
     // Whatever goes wrong, the Java we already have is better than nothing, and so is the
     // Java of an installed launcher: the player never has to delete anything.
-    let java = match (update, current, system::find_launcher_java(store)) {
+    let java = match (update, current, system::find_launcher_java(store).filter(|_| use_system)) {
         (Ok(java), _, _) => java,
-        (Err(e), Some(java), _) if !reinstall => {
+        (Err(e), Some(java), system) if !reinstall || system.is_none() => {
             system::log(store, &format!("Java update failed, using the installed one: {e:#}"));
             // A damaged Java is never started: the next try downloads it again.
             let reason = format!("{e:#}");
@@ -238,7 +238,7 @@ pub(crate) fn update_and_spawn(
         }
         (Err(e), _, Some(system)) => {
             system::log(store, &format!("Java cannot be installed ({e:#}). Trying the Java in {}", system.java_home.display()));
-            return launch_with_system_java(store, &system, true, started, min_time, report);
+            return launch_with_system_java(store, &system, ours_failed, started, min_time, report);
         }
         (Err(e), _, None) => return Err(e),
     };
@@ -248,7 +248,7 @@ pub(crate) fn update_and_spawn(
     let log = store.join(LOG_FILE);
     // Java that cannot even be started is downloaded again next time. If that does not help,
     // the Java of an installed launcher is the way out.
-    let system = system::find_launcher_java(store);
+    let system = system::find_launcher_java(store).filter(|_| use_system);
     match spawn_launcher(&java.java_home, system.as_ref(), &log, ours_failed) {
         Ok(_) => Ok(()),
         Err(e) => {
@@ -307,21 +307,24 @@ fn launch_with_system_java(
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
     system::log(store, &format!("Starting with the Java in {}", system.java_home.display()));
     let log = store.join(LOG_FILE);
-    if !ours_failed {
-        if let Err(e) = spawn_launcher(&system.java_home, Some(system), &log, false) {
+    if ours_failed {
+        // Our Java failed before: use the installed launcher's Java and tell the launcher to
+        // install a working Java of ours itself. Do not require our damaged Java to still exist.
+        return spawn_launcher(&system.java_home, Some(system), &log, true)
+            .map(|_| ())
+            .map_err(|e| e.context(NOT_STARTED));
+    }
+    match spawn_launcher(&system.java_home, Some(system), &log, false) {
+        Ok(_) => return Ok(()),
+        Err(e) => {
             system::log(store, &format!("The launcher could not be started with the Java in {}: {e:#}", system.java_home.display()));
-            let _ = e;
         }
     }
-    // If the Java of the launcher does not start the launcher either, the Java of this prestarter
-    // is started with it once more: the launcher itself installs a working Java with it.
+    // If the Java of the launcher does not start the launcher either, try our installed Java.
     let Some(java) = install::installed(store).or_else(|| install::remembered(store)) else {
         return Err(anyhow::anyhow!(NOT_STARTED));
     };
-    // Never this prestarter's Java itself: if that cannot start the launcher, nothing helps.
-    if !ours_failed {
-        system::log(store, &format!("Starting with the Java in {} and {}={}", java.java_home.display(), runner::ARG_OUR_JAVA_FAILED, "true"));
-    }
+    system::log(store, &format!("Starting with the Java in {} and {}={}", java.java_home.display(), runner::ARG_OUR_JAVA_FAILED, "true"));
     spawn_launcher(&java.java_home, Some(system), &log, true)
         .map(|_| ())
         .map_err(|e| e.context(NOT_STARTED))
