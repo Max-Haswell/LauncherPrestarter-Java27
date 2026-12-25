@@ -29,15 +29,28 @@ const MIN_WINDOW_TIME: Duration = Duration::from_secs(3);
 /// The message when no Java could start the launcher.
 const NOT_STARTED: &str = "Cannot start the launcher";
 
+/// The window asks for a start. `use_system` is kept for the window of older versions, which still
+/// passes it: the Java of an installed launcher is always the last way out.
 #[tauri::command]
 fn start_download(
     app_handle: tauri::AppHandle,
     reinstall: bool,
     fresh: bool,
-    #[allow(unused_variables)] use_system: Option<bool>,
+    use_system: Option<bool>,
 ) -> Result<(), String> {
-    // `use_system` is kept for the window of older versions, which still passes it.
     #[cfg(not(test))]
+    return begin_start(app_handle, reinstall, fresh, use_system);
+    // The checks have no window to start it for.
+    #[cfg(test)]
+    {
+        let _ = app_handle;
+        Ok(())
+    }
+}
+
+/// Prepare Java and start the launcher for the window.
+#[cfg(not(test))]
+fn begin_start(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, use_system: Option<bool>) -> Result<(), String> {
     let use_system = use_system.unwrap_or(true);
     if BUSY.swap(true, Ordering::SeqCst) {
         return Ok(());

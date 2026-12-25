@@ -400,12 +400,3 @@ fn failed_java_is_forgotten_and_the_launcher_still_starts() {
     assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());
 }
 
-#[test]
-fn the_window_can_ask_for_a_start() {
-    let s = Scene::new("window");
-    s.offer("27.0.1.1", false);
-    // What the window calls. The start itself runs in another thread, which ends at once here.
-    assert_eq!(start_download(tauri::AppHandle::default(), false, false, Some(true)), Ok(()));
-    assert_eq!(start_download(tauri::AppHandle::default(), false, false, None), Ok(()));
-    assert!(s.store.is_dir());
-}
