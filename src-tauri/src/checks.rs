@@ -615,7 +615,7 @@ fn starts_with_the_java_of_the_launcher_if_java_cannot_be_installed() {
     s.offer_breaking_off("27.0.1.1");
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
-    assert!(s.command().starts_with(&system_home), "{}", s.command());
+    assert!(s.command().starts_with(&java_program(&system_home)), "{}", s.command());
 }
 
 #[cfg(windows)]
