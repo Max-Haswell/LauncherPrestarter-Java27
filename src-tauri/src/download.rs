@@ -85,6 +85,9 @@ pub fn fetch_manifest(
     #[cfg(test)]
     {
         let _ = (timeout, public_key);
+        if !crate::config::same_thread() {
+            return Err(anyhow!("Request failed: the server is not reachable"));
+        }
         *pretend::REQUESTS.lock().unwrap() += 1;
         return match pretend::OFFER.lock().unwrap().as_ref() {
             Some((manifest, _)) => Ok((manifest.clone(), 0)),
@@ -150,6 +153,9 @@ pub fn download_file(
     #[cfg(test)]
     {
         let _ = base_urls;
+        if !crate::config::same_thread() {
+            return Err(anyhow!("Request failed: the server is not reachable"));
+        }
         let archive = pretend::OFFER
             .lock()
             .unwrap()

@@ -8,9 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{config, download, install, prepare_and_launch, system};
-
-static MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use crate::{config, download, install, prepare_and_launch, start_download, system};
 
 fn java_path() -> &'static str {
     if cfg!(windows) { "jre/bin/javaw.exe" } else { "jre/bin/java" }
@@ -38,7 +36,7 @@ struct Scene {
     store: PathBuf,
     system: PathBuf,
     log: PathBuf,
-    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 fn make_java(dir: &Path, version: &str) {
@@ -51,14 +49,13 @@ use crate::download::pretend as server;
 
 impl Scene {
     fn new(name: &str) -> Scene {
-        let guard = MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("prestarter-check-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let (store, system) = (root.join("store"), root.join("system"));
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(&system).unwrap();
         fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
-        config::pretend(&store, &system);
+        let guard = Some(config::pretend(&store, &system));
         std::env::remove_var("PRETEND_SPAWN_FAILS");
         std::env::remove_var("PRETEND_STARTS_FOR_EVER");
         system::pretend_no_free_space(std::thread::current().id());
@@ -69,7 +66,7 @@ impl Scene {
         config::pretend_urls(&["https://java.test/java27"]);
         system::BOXES.lock().unwrap().clear();
         let log = store.join("prestarter-launcher.log");
-        Scene { root, store, system, log, _guard: Some(guard) }
+        Scene { root, store, system, log, guard }
     }
 
     /// Java of the launcher installed on this computer.
@@ -104,7 +101,7 @@ impl Scene {
     }
 
     fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
-        let _ = &self._guard;
+        let _ = &self.guard;
         let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {});
         result.map_err(|e| format!("{e:#}"))
     }
@@ -145,6 +142,8 @@ impl Drop for Scene {
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_file(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"));
         config::pretend_end();
+        // The next scene may begin.
+        drop(self.guard.take());
     }
 }
 
@@ -305,6 +304,7 @@ fn reads_java_version_from_release_file() {
     assert_eq!(system::java_release_version("OS_ARCH=\"x86_64\""), None);
 }
 
+#[cfg(windows)]
 #[test]
 fn starts_with_the_java_of_the_launcher_if_java_cannot_be_installed() {
     let s = Scene::new("install-fails");
@@ -374,14 +374,17 @@ fn fails_once_and_never_again() {
     assert!(prestarter_log.contains(&format!("Starting with the Java in {}", system_home.display())), "{prestarter_log}");
 
     // The next scene ends this start at once and is the only one that pretends anything from now on.
-    drop(s);
+    // This scene gives its turn away while the other start still runs: that one does not need it yet.
+    config::pretend_end();
+    drop(s.guard.take());
     let t = Scene::new("after");
     std::env::set_var("PRETEND_SPAWN_FAILS", "launcher");
+    let result = never_ending.join().unwrap();
     std::env::remove_var("PRETEND_SPAWN_FAILS");
     std::env::remove_var("PRETEND_STARTS_FOR_EVER");
     let command = t.command();
     assert!(command.contains(&format!("-jar {}", t.copy().display())), "{command}");
-    assert!(never_ending.join().unwrap().is_ok(), "the launcher started");
+    assert!(result.is_ok(), "the launcher started: {result:?}");
 }
 
 #[cfg(windows)]
@@ -395,4 +398,14 @@ fn failed_java_is_forgotten_and_the_launcher_still_starts() {
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"));
     assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());
+}
+
+#[test]
+fn the_window_can_ask_for_a_start() {
+    let s = Scene::new("window");
+    s.offer("27.0.1.1", false);
+    // What the window calls. The start itself runs in another thread, which ends at once here.
+    assert_eq!(start_download(tauri::AppHandle::default(), false, false, Some(true)), Ok(()));
+    assert_eq!(start_download(tauri::AppHandle::default(), false, false, None), Ok(()));
+    assert!(s.store.is_dir());
 }

@@ -57,8 +57,21 @@ jobs:
           PRESTARTER_PUBLIC_KEY: ''
         run: |
           mkdir -p out
-          cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture > out/test.txt 2>&1
+          timeout -k 10 240 cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture --test-threads=1 > out/test.txt 2>&1
           echo "exit=$?" >> out/test.txt
+
+      - name: Rust tests, one after another
+        if: always()
+        shell: bash
+        env:
+          PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27
+          PRESTARTER_ALLOW_HTTP: '1'
+          PRESTARTER_PUBLIC_KEY: ''
+        run: |
+          mkdir -p out
+          # If one of the tests hung, this shows how far they got.
+          timeout -k 10 120 cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture --test-threads=1 --skip never_again --skip finds_java_next_to --skip allows_only_one > out/test-one-by-one.txt 2>&1
+          echo "exit=$?" >> out/test-one-by-one.txt
 
       - name: Frontend checks
         if: matrix.os == 'ubuntu-latest'
@@ -79,13 +92,18 @@ jobs:
           TAG: ${{ github.run_attempt }}-${{ github.job }}
         run: |
           files=$(ls out/*.txt 2>/dev/null || true)
+          # The noise of cargo left out, so that the end of each file is all there.
+          for f in $files; do
+            grep -v -e '^  Downloaded ' -e '^   Compiling ' -e '^  Checking ' -e '^    Updating ' -e '^     Locking ' -e '^      Adding ' "$f" > "$f.short" || true
+            mv "$f.short" "$f"
+          done
           body=$(mktemp)
           {
             echo "Checks $TARGET, run ${{ github.run_id }}"
             for f in $files; do
               echo; echo "### $f"
               echo '```'
-              tail -c 30000 "$f"
+              tail -c 12000 "$f"
               echo '```'
             done
           } > "$body"

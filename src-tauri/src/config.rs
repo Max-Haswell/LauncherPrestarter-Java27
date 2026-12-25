@@ -33,15 +33,30 @@ pub fn in_pretend() -> bool {
 }
 
 /// Folders and addresses of a test scene instead of the real ones.
+/// No two scenes at a time: the other tests wait for the lock the scene holds.
 #[cfg(test)]
-pub fn pretend(store: &Path, system: &Path) {
+pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()> {
+    let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
     *tested::STORE.lock().unwrap() = Some(store.to_path_buf());
     *tested::SYSTEM.lock().unwrap() = Some(system.to_path_buf());
-    // The other tests must not see this scene: they wait for it.
-    let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::forget(scene);
     SCENE.swap(true, std::sync::atomic::Ordering::SeqCst);
+    scene
+}
+
+/// The thread that plays the scene: only it sees the pretend folders. A start in another
+/// thread ends where it would have to go on, so that it can never wait for ever in a test.
+#[cfg(test)]
+pub fn same_thread() -> bool {
+    *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
+}
+
+/// Another launcher installed on this computer, in the same scene.
+/// The thread that plays the scene: only it sees the pretend folders. A start in another
+/// thread ends where it would have to go on, so that it can never wait for ever in a test.
+#[cfg(test)]
+pub fn same_thread() -> bool {
+    *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
 }
 
 /// Another launcher installed on this computer, in the same scene.
@@ -65,11 +80,6 @@ pub fn pretend_end() {
         *tested::SYSTEM.lock().unwrap() = None;
         *tested::URLS.lock().unwrap() = Vec::new();
         SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
-        LOCK.clear_poison();
-        drop(thread);
-        // Lets the next scene in. The scene's own guard keeps the lock free until the thread ends,
-        // so the lock is dropped here once more than it was taken: it is taken back and dropped at once.
-        drop(LOCK.lock());
     }
 }
 

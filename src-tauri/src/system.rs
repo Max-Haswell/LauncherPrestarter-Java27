@@ -73,7 +73,9 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     }
     // The real answer would depend on this computer: only the tests of the disk itself need it.
     #[cfg(test)]
-    if crate::config::in_pretend_or_alone() && std::env::var_os("PRETEND_REAL_FREE_SPACE").is_none() {
+    if crate::config::in_pretend_or_alone() && std::env::var_os("PRETEND_REAL_FREE_SPACE").is_none()
+        && std::env::var_os("PRETEND_REAL_FREE_SPACE_BESIDE_SCENE").is_none()
+    {
         return None;
     }
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -311,9 +313,11 @@ mod tests {
     #[test]
     fn reports_a_full_disk() {
         std::env::set_var("PRETEND_REAL_FREE_SPACE", "1");
+        std::env::set_var("PRETEND_REAL_FREE_SPACE_BESIDE_SCENE", "1");
         #[cfg(windows)]
         assert!(free_space(&std::env::temp_dir()).is_some_and(|free| free > 0));
         std::env::remove_var("PRETEND_REAL_FREE_SPACE");
+        std::env::remove_var("PRETEND_REAL_FREE_SPACE_BESIDE_SCENE");
         assert!(check_free_space(None, u64::MAX).is_ok());
         assert!(check_free_space(Some(10), 10).is_ok());
         assert!(check_free_space(Some(9), 10).is_err());

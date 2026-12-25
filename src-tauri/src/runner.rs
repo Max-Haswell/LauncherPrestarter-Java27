@@ -35,6 +35,10 @@ pub fn java_executable_file(java_dir: &Path) -> PathBuf {
 
 /// LaunchServer appends the launcher JAR to the prestarter. The file from a release has none.
 pub fn check_launcher_attached() -> Result<()> {
+    #[cfg(test)]
+    if !crate::config::same_thread() {
+        return Err(anyhow::anyhow!("No launcher inside this file"));
+    }
     let attached = File::open(env::current_exe()?)
         .ok()
         .and_then(|file| ZipArchive::new(file).ok())
@@ -202,6 +206,10 @@ pub fn old_java_copies(names: &[OsString], own: &str, running: impl Fn(u32) -> b
 
 /// Java folders of launcher starts that are over.
 pub fn remove_java_copies(store: &Path) {
+    #[cfg(test)]
+    if !crate::config::same_thread() {
+        return;
+    }
     let own = format!("jre-own-{}", std::process::id());
     let Ok(entries) = fs::read_dir(store.join("updates")) else {
         return;

@@ -30,10 +30,14 @@ const MIN_WINDOW_TIME: Duration = Duration::from_secs(3);
 const NOT_STARTED: &str = "Cannot start the launcher";
 
 #[tauri::command]
-fn start_download(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, use_system: Option<bool>) -> Result<(), String> {
+fn start_download(
+    app_handle: tauri::AppHandle,
+    reinstall: bool,
+    fresh: bool,
+    #[allow(unused_variables)] use_system: Option<bool>,
+) -> Result<(), String> {
+    // `use_system` is kept for the window of older versions, which still passes it.
     #[cfg(not(test))]
-    let use_system = use_system.unwrap_or(true);
-    #[cfg(test)]
     let use_system = use_system.unwrap_or(true);
     if BUSY.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -72,8 +76,7 @@ enum Step {
 /// Update Java if needed and start the launcher, not earlier than `min_time` from now.
 /// `reinstall` downloads Java again even if the installed one looks fine.
 /// `fresh` starts that download from the beginning.
-/// `use_system` is kept for the window of older versions, which still passes it: the Java of an
-/// installed launcher is always the last way out.
+/// `use_system` false ignores the Java of an installed launcher: the checks try that too.
 /// `min_time` is how long the window stays; the checks do not wait for it.
 fn prepare_and_launch(
     reinstall: bool,
@@ -110,12 +113,12 @@ fn update_and_spawn(
     store: &Path,
     reinstall: bool,
     fresh: bool,
-    #[allow(unused_variables)] use_system: bool,
+    use_system: bool,
     min_time: Duration,
-    #[allow(unused_variables)]
     report: &dyn Fn(Step),
 ) -> Result<()> {
     let started = Instant::now();
+    let _ = report;
     check_launcher_attached()?;
     install::remove_temp_folders(store);
     remove_java_copies(store);
@@ -124,7 +127,7 @@ fn update_and_spawn(
     // The launcher started by its own installed Java needs nothing else, as long as the
     // server does not offer another Java. Java installed here comes first: a newer Java of the
     // server must reach those players too.
-    let system = system::find_launcher_java(store).filter(|_| !reinstall);
+    let system = system::find_launcher_java(store).filter(|_| use_system && !reinstall);
     if let (None, Some(system)) = (&current, &system) {
         // Asking the server must not delay this start for long.
         let offer = fetch_manifest(&java_urls(), &platform(), Duration::from_secs(2), PUBLIC_KEY);
