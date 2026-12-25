@@ -56,6 +56,7 @@ impl Scene {
     fn new(name: &str) -> Scene {
         let s = Scene::folders(name);
         let holder = s.holder.clone();
+        // The thread of the scenes plays this scene from now on.
         pretend(move || {
             holder.pretend_here();
             SCENE_THREAD.with(|current| *current.borrow_mut() = Some(holder));
@@ -82,11 +83,10 @@ impl Scene {
         fs::create_dir_all(&system).unwrap();
         fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
         let log = store.join("prestarter-launcher.log");
-        let holder = Arc::new(SceneHolder { store: store.clone(), system: system.clone(), guard: std::sync::Mutex::new(None) });
+        let holder = Arc::new(SceneHolder { store: store.clone(), system: system.clone() });
         Scene { root, store, system, log, holder }
     }
 
-    /// Everything that is pretended for a scene, in the thread that plays it.
     /// Whether the thread of this test plays this scene: only then do the pretend folders of this
     /// test belong to the scene, and only then can this test look at them.
     fn holds(&self) -> bool {
@@ -269,21 +269,19 @@ fn until_done(started: std::sync::mpsc::Receiver<anyhow::Result<()>>) -> Result<
     }
 }
 
-/// The thread that plays a scene, with what is pretended for that scene. There is at most one
-/// scene at a time in all the checks; every test that asks for a scene has to wait for it.
+/// What is pretended for the scene of a test, in the thread that plays the scene. There is at
+/// most one scene at a time in all the checks; every test that asks for a scene has to wait for it.
 struct SceneHolder {
     store: PathBuf,
     system: PathBuf,
-    /// What the scene thread got from `config::pretend`: a guard that never holds anything.
-    guard: std::sync::Mutex<Option<std::sync::MutexGuard<'static, ()>>>,
 }
 
 impl SceneHolder {
     /// Everything that is pretended for the scene, in the thread that plays it.
     fn pretend_here(&self) {
-        let guard = config::pretend(&self.store, &self.system);
+        // What comes back never holds anything: the pretend folders belong to this thread alone.
+        let _guard = config::pretend(&self.store, &self.system);
         assert!(config::in_pretend(), "another scene was not ended before this one");
-        self.guard.lock().unwrap_or_else(|e| e.into_inner()).replace(guard);
         config::refuse_starting(None);
         system::pretend_no_free_space(std::thread::current().id());
         config::pretend_system(&self.system);
@@ -326,9 +324,10 @@ fn play<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> std::sy
             }
         });
         let result = work();
+        // The next scene may begin, also when the test of this scene failed.
         SCENE_THREAD.with(|current| {
-            if let Some(holder) = current.borrow().as_ref() {
-                holder.pretend_here();
+            if let Some(holder) = current.borrow_mut().take() {
+                holder.end_pretending();
             }
         });
         let _ = send.send(result);
@@ -373,10 +372,10 @@ impl NeverEnding {
 
 impl Drop for Scene {
     fn drop(&mut self) {
+        // Nothing is pretended for a scene once its test is over, also when the test failed:
+        // the thread of the scenes ends it before the next test is played.
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_file(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"));
-        // The next scene may begin.
-        drop(self.holder.guard.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
 }
 
