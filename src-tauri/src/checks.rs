@@ -1,0 +1,289 @@
+//! Starts of the launcher, tested with a pretend server and a pretend Java.
+//! Only built and run by the `checks` workflow.
+#![allow(dead_code, unused_imports, clippy::all)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
+
+use crate::{config, download, install, prepare_and_launch, system, Duration, FAILURES};
+
+static MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn java_path() -> &'static str {
+    if cfg!(windows) { "jre/bin/javaw.exe" } else { "jre/bin/java" }
+}
+
+fn tar_gz(file: &str) -> Vec<u8> {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(4);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder.append_data(&mut header, file, &b"java"[..]).unwrap();
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct Scene {
+    root: PathBuf,
+    store: PathBuf,
+    system: PathBuf,
+    log: PathBuf,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+fn make_java(dir: &Path, version: &str) {
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::write(dir.join(java_path().trim_start_matches("jre/")), b"java").unwrap();
+    fs::write(dir.join("release"), format!("IMPLEMENTOR=\"BellSoft\"\nJAVA_VERSION=\"{version}\"\nOS_ARCH=\"x86_64\"\n")).unwrap();
+}
+
+use crate::download::pretend as server;
+
+impl Scene {
+    fn new(name: &str) -> Scene {
+        let guard = MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("prestarter-check-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (store, system) = (root.join("store"), root.join("system"));
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
+        config::pretend(&store, &system);
+        system::PRETEND_NO_FREE_SPACE.store(true, Ordering::SeqCst);
+        *server::OFFER.lock().unwrap() = None;
+        *server::REQUESTS.lock().unwrap() = 0;
+        system::BOXES.lock().unwrap().clear();
+        FAILURES.store(0, Ordering::SeqCst);
+        std::env::remove_var("PRETEND_SPAWN_FAILS");
+        let log = store.join("prestarter-launcher.log");
+        Scene { root, store, system, log, _guard: guard }
+    }
+
+    /// Java of the launcher installed on this computer.
+    fn system_java(&self, version: &str) -> PathBuf {
+        let home = self.system.join("updates").join(format!("jre-{version}-winX64"));
+        make_java(&home, version);
+        home
+    }
+
+    /// Java installed earlier by this prestarter.
+    fn our_java(&self, version: &str) -> PathBuf {
+        let home = self.store.join("updates").join(format!("jre-{version}-winX64"));
+        make_java(&home, version);
+        let archive = tar_gz(java_path());
+        let manifest = format!(
+            "{{\n  \"version\": \"{version}\",\n  \"filename\": \"jre-{version}-windows-amd64.zip\",\n  \"size\": 9,\n  \"sha256\": \"{}\"\n}}",
+            sha256_of(&archive)
+        );
+        fs::write(self.store.join("prestarter-java27.json"), manifest).unwrap();
+        home
+    }
+
+    fn offer(&self, version: &str, damaged: bool) {
+        let archive = tar_gz(java_path());
+        let manifest = download::Manifest {
+            version: version.into(),
+            filename: format!("jre-{version}-windows-amd64.zip"),
+            size: archive.len() as u64,
+            sha256: if damaged { "BAD".into() } else { sha256_of(&archive) },
+        };
+        *server::OFFER.lock().unwrap() = Some((manifest, archive));
+    }
+
+    fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
+        let result = prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {});
+        result.map_err(|e| format!("{e:#}"))
+    }
+
+    /// The command the launcher was started with.
+    fn command(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn prestarter_log(&self) -> String {
+        fs::read_to_string(self.store.join("prestarter.log")).unwrap_or_default()
+    }
+
+    fn our_folder(&self, version: &str) -> PathBuf {
+        self.store.join("updates").join(format!("jre-{version}-{}", config::java_dir_suffix()))
+    }
+
+    fn copy(&self) -> PathBuf {
+        self.store.join("prestarter-own-HaswellTest.exe")
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_file(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"));
+        config::pretend_end();
+    }
+}
+
+#[test]
+fn installs_java_from_the_server_and_starts_it() {
+    let s = Scene::new("first");
+    s.offer("27.0.1.1", false);
+    s.start(false, false, true).unwrap();
+    assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
+    assert!(s.command().contains("jre-27.0.1.1-") && s.command().contains("-Dlauncher.noJavaCheck=true -jar"), "{}", s.command());
+    assert!(!s.command().contains("prestarter-own-"), "no copy without an installed launcher: {}", s.command());
+}
+
+#[test]
+fn starts_with_java_of_the_installed_launcher_if_server_is_unreachable() {
+    let s = Scene::new("offline-system");
+    let home = s.system_java("27.0.1.1");
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
+    assert!(!s.store.join("prestarter-java27.json").exists(), "nothing was installed");
+    assert!(s.prestarter_log().contains("Starting with the Java in"));
+}
+
+#[test]
+fn installs_the_java_of_the_server_if_it_is_newer() {
+    let s = Scene::new("newer");
+    s.system_java("27.0.0.1");
+    s.offer("27.0.1.1", false);
+    s.start(false, false, true).unwrap();
+    assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
+    assert!(!s.command().contains(&s.system.display().to_string()), "{}", s.command());
+    assert!(s.system.join("updates").join("jre-27.0.0.1-winX64").join("bin").is_dir(), "the launcher's Java is untouched");
+}
+
+#[test]
+fn uses_our_java_first_and_keeps_server_updates() {
+    let s = Scene::new("ours");
+    s.system_java("27.0.1.1");
+    let home = s.our_java("27.0.1.1");
+    s.offer("27.0.1.1", false);
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
+    assert_eq!(*server::REQUESTS.lock().unwrap(), 1);
+
+    // Newer Java of the server replaces ours.
+    let s = Scene::new("ours-newer");
+    let system_home = s.system_java("27.0.1.1");
+    s.our_java("27.0.0.1");
+    s.offer("27.0.1.1", false);
+    s.start(false, false, true).unwrap();
+    assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
+    assert!(!s.store.join("updates").join(format!("jre-27.0.0.1-{}", config::java_dir_suffix())).exists());
+    assert!(system_home.join("bin").is_dir());
+}
+
+#[test]
+fn starts_with_a_copy_of_the_exe_beside_an_installed_launcher() {
+    let s = Scene::new("copy");
+    s.system_java("27.0.1.1");
+    s.offer("27.0.1.1", false);
+    s.start(false, false, true).unwrap();
+    assert!(s.copy().is_file());
+    assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());
+
+    let s = Scene::new("copy-system");
+    s.system_java("27.0.1.1");
+    s.start(false, false, true).unwrap();
+    assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());
+}
+
+#[test]
+fn decides_which_java_in_use_may_stay() {
+    let s = Scene::new("in-use");
+    let target = s.our_folder("27.0.1.1");
+    fs::create_dir_all(&target).unwrap();
+    // Java of the launcher on this computer: never ours to move.
+    s.system_java("27.0.1.1");
+    assert!(!install::may_stay_in_use(&s.store, &target));
+    // No Java of ours installed yet.
+    assert!(!install::may_stay_in_use(&s.store, &target));
+    // Our Java of another version, still in the folder.
+    s.our_java("27.0.0.1");
+    assert!(install::may_stay_in_use(&s.store, &target));
+    assert!(!install::may_stay_in_use(&s.store, &s.our_folder("27.0.0.1")));
+}
+
+#[test]
+fn failed_java_is_forgotten_and_its_folder_removed() {
+    let s = Scene::new("nostart");
+    s.offer("27.0.1.1", false);
+    std::env::set_var("PRETEND_SPAWN_FAILS", "1");
+    let error = s.start(false, false, true).unwrap_err();
+    let expected = format!(
+        "Cannot start the launcher: Cannot start {}: Access is denied. (os error 5)",
+        s.our_folder("27.0.1.1").join("bin").join("javaw.exe").display()
+    );
+    assert_eq!(error, expected);
+    assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
+    assert!(!s.store.join("updates").join(format!("jre-own-{}", std::process::id())).exists(), "its folder is removed");
+}
+
+#[test]
+fn falls_back_to_the_java_of_the_launcher() {
+    let s = Scene::new("fallback");
+    let system_home = s.system_java("27.0.1.1");
+    s.offer("27.0.1.1", false);
+    std::env::set_var("PRETEND_SPAWN_FAILS", "1");
+    s.start(false, false, true).unwrap();
+    assert!(s.prestarter_log().contains("Trying the Java in"));
+    assert!(s.command().starts_with(&system_home.join("bin").join("javaw.exe").display().to_string()), "{}", s.command());
+}
+
+#[test]
+fn explains_why_nothing_worked() {
+    let s = Scene::new("offline");
+    let error = s.start(false, false, true).unwrap_err();
+    assert!(error.contains("Request failed") && error.contains("Cannot use the folder"), "{error}");
+    assert!(s.prestarter_log().contains("Request failed"), "the log has the reason");
+    let s = Scene::new("damaged");
+    s.offer("27.0.1.1", true);
+    let error = s.start(false, false, true).unwrap_err();
+    assert!(error.contains("Checksum mismatch"), "{error}");
+}
+
+#[test]
+fn fresh_reinstall_downloads_from_the_beginning() {
+    let s = Scene::new("fresh");
+    s.offer("27.0.1.1", true);
+    assert!(s.start(false, false, true).unwrap_err().contains("Checksum mismatch"));
+    let count = || fs::read_dir(&s.store).unwrap().count();
+    let before = count();
+    assert!(s.start(true, true, true).unwrap_err().contains("Checksum mismatch"));
+    assert_eq!(count(), before);
+}
+
+#[test]
+fn cleaner_leaves_java_alone() {
+    let s = Scene::new("clean");
+    let updates = s.store.join("updates");
+    fs::create_dir_all(updates.join("jre-27.0.1.1-winX64/bin")).unwrap();
+    fs::create_dir_all(updates.join("jre-own-1/bin")).unwrap();
+    fs::create_dir_all(updates.join(format!("jre-own-{}/bin", std::process::id()))).unwrap();
+    fs::create_dir_all(s.store.join("prestarter-tmp-77/unpacked")).unwrap();
+    fs::create_dir_all(s.store.join("prestarter-replaced-77")).unwrap();
+    install::remove_temp_folders(&s.store);
+    crate::runner::remove_java_copies(&s.store);
+    assert!(updates.join("jre-27.0.1.1-winX64/bin").is_dir());
+    assert!(!updates.join("jre-own-1").exists());
+    assert!(updates.join(format!("jre-own-{}", std::process::id())).exists());
+    assert!(!s.store.join("prestarter-tmp-77").exists());
+    assert!(!s.store.join("prestarter-replaced-77").exists());
+}
+
+#[test]
+fn reads_java_version_from_release_file() {
+    let release = "IMPLEMENTOR=\"BellSoft\"\nJAVA_VERSION=\"27.0.1.1\"\nOS_ARCH=\"x86_64\"";
+    assert_eq!(system::java_release_version(release).as_deref(), Some("27.0.1.1"));
+    assert_eq!(system::java_release_version("OS_ARCH=\"x86_64\""), None);
+}

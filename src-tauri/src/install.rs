@@ -122,7 +122,7 @@ fn install_from(
         // A folder cannot be renamed while a game is running from it. Java of another
         // version that is in use stays where it is: the new one is installed beside it.
         if let Err(e) = fs::rename(&target, &replaced) {
-            if !other_java_in_use(store, &target) {
+            if !may_stay_in_use(store, &target) {
                 return Err(e).context(BUSY_REPLACE);
             }
         }
@@ -145,9 +145,9 @@ fn partial_file(store: &Path, manifest: &Manifest) -> PathBuf {
     store.join(format!("{PARTIAL_PREFIX}{}.part", manifest.sha256.to_ascii_lowercase()))
 }
 
-/// An installed Java of another version is still in the `updates` folder, and was installed
-/// by this prestarter: Java of a launcher installed on this computer is not ours to move.
-fn other_java_in_use(store: &Path, target: &Path) -> bool {
+/// Whether a Java folder in use may stay: only a Java of another version that this prestarter
+/// installed itself. Java of a launcher installed on this computer is not ours to move.
+pub fn may_stay_in_use(store: &Path, target: &Path) -> bool {
     let Ok(entries) = fs::read_dir(store.join("updates")) else {
         return false;
     };

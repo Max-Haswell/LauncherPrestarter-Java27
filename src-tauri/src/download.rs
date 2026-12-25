@@ -66,12 +66,30 @@ fn get(url: &str, timeout: Option<Duration>, offset: u64) -> Result<Response> {
 
 /// The manifest from the first server that has a valid one, and the number of that server.
 /// An empty `public_key` means that signatures are not required.
+#[cfg(test)]
+mod pretend {
+    use super::Manifest;
+    /// The answer of a pretend server: `None` means it is not reachable.
+    pub static OFFER: std::sync::Mutex<Option<(Manifest, Vec<u8>)>> = std::sync::Mutex::new(None);
+    pub static REQUESTS: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+}
+
 pub fn fetch_manifest(
     base_urls: &[&str],
     platform: &str,
     timeout: Duration,
     public_key: &str,
 ) -> Result<(Manifest, usize)> {
+    #[cfg(test)]
+    {
+        let _ = (timeout, public_key);
+        *pretend::REQUESTS.lock().unwrap() += 1;
+        return match pretend::OFFER.lock().unwrap().as_ref() {
+            Some((manifest, _)) => Ok((manifest.clone(), 0)),
+            None => Err(anyhow!("Request failed: {}/{} is not reachable", base_urls.first().unwrap_or(&""), platform)),
+        };
+    }
+    #[allow(unreachable_code)]
     let mut error = anyhow!("No server address");
     for (index, base_url) in base_urls.iter().enumerate() {
         match fetch_one(&format!("{base_url}/{platform}.json"), timeout, public_key) {
@@ -127,6 +145,25 @@ pub fn download_file(
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    #[cfg(test)]
+    {
+        let _ = (base_urls, progress);
+        let archive = pretend::OFFER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, archive)| archive.clone())
+            .ok_or_else(|| anyhow!("Request failed: the server is not reachable"))?;
+        // A manifest with this checksum stands for a damaged download.
+        if manifest.sha256 == "BAD" {
+            let _ = std::fs::write(dest, &archive);
+            return Err(anyhow!("Checksum mismatch: the downloaded Java archive is damaged"));
+        }
+        std::fs::write(dest, &archive).with_context(|| format!("Cannot write {}", dest.display()))?;
+        progress(manifest.size, manifest.size);
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
     let attempts = ATTEMPTS.max(2 * base_urls.len() as u32);
     let mut file = open_partial(dest)?;
     let mut attempt = 1;

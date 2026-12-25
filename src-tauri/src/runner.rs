@@ -46,16 +46,7 @@ pub fn check_launcher_attached() -> Result<()> {
 /// The launcher keeps running the Java it was started with, so on Windows that Java gets a copy
 /// of its `bin` folder: otherwise the Java here could never be replaced.
 pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Child> {
-    let (java_exe, folder) = if let Some(system) = system {
-        (java_executable_file(&system.java_home), None)
-    } else if cfg!(windows) {
-        let own_folder = java_dir.with_file_name(format!("jre-own-{}", std::process::id()));
-        copy_java(java_dir, &own_folder)?;
-        (java_executable_file(&own_folder), Some(own_folder))
-    } else {
-        (java_executable_file(java_dir), None)
-    };
-
+    let (java_exe, folder) = launcher_java(java_dir, system)?;
     let current_exe = env::current_exe()?;
     let args: Vec<_> = env::args_os().skip(1).collect();
 
@@ -64,25 +55,14 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
     let copy = system.and_then(|system| copy_of_this_file(&system.launcher_dir));
     let launcher_file = copy.clone().unwrap_or(current_exe);
 
-    let mut command = Command::new(&java_exe);
-    command
-        .arg("-Dlauncher.noJavaCheck=true")
-        .arg("-jar")
-        .arg(&launcher_file)
-        .args(args);
     // The log of the previous start may explain a crash: keep it.
     if fs::metadata(log).is_ok_and(|m| m.len() > 0) {
         let _ = fs::rename(log, log.with_extension("previous.log"));
     }
-    // A log that cannot be written must not stop the launch.
-    if let Ok(output) = File::create(log) {
-        if let Ok(errors) = output.try_clone() {
-            command.stdout(output).stderr(errors);
-        }
-    }
-    command
-        .spawn()
-        .with_context(|| format!("Cannot start {}", java_exe.display()))
+
+    let started = start_launcher(&java_exe, &launcher_file, &args, log);
+    started
+        .map_err(|e| e.context(format!("Cannot start {}", java_exe.display())))
         .inspect_err(|_| {
             // The launcher needs neither a Java nor a launcher file it could not be started with.
             if let Some(folder) = &folder {
@@ -92,6 +72,62 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
                 let _ = fs::remove_file(copy);
             }
         })
+}
+
+/// The Java to start the launcher with: its own, the one of the installed launcher, or a copy.
+#[cfg(not(test))]
+fn launcher_java(java_dir: &Path, system: Option<&LauncherJava>) -> Result<(PathBuf, Option<PathBuf>)> {
+    if let Some(system) = system {
+        return Ok((java_executable_file(&system.java_home), None));
+    }
+    if cfg!(windows) {
+        let own_folder = java_dir.with_file_name(format!("jre-own-{}", std::process::id()));
+        copy_java(java_dir, &own_folder)?;
+        return Ok((java_executable_file(&own_folder), Some(own_folder)));
+    }
+    Ok((java_executable_file(java_dir), None))
+}
+
+#[cfg(test)]
+fn launcher_java(java_dir: &Path, system: Option<&LauncherJava>) -> Result<(PathBuf, Option<PathBuf>)> {
+    // No `bin` folder is copied in the checks.
+    match system {
+        Some(system) => Ok((java_executable_file(&system.java_home), None)),
+        None => Ok((java_executable_file(java_dir), None)),
+    }
+}
+
+#[cfg(not(test))]
+fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path) -> Result<Child> {
+    let mut command = Command::new(java_exe);
+    command
+        .arg("-Dlauncher.noJavaCheck=true")
+        .arg("-jar")
+        .arg(launcher_file)
+        .args(args);
+    // A log that cannot be written must not stop the launch.
+    if let Ok(output) = File::create(log) {
+        if let Ok(errors) = output.try_clone() {
+            command.stdout(output).stderr(errors);
+        }
+    }
+    Ok(command.spawn()?)
+}
+
+/// The checks do not start a launcher: the command it would be started with is the log.
+#[cfg(test)]
+fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path) -> Result<Child> {
+    if env::var_os("PRETEND_SPAWN_FAILS").is_some() {
+        return Err(anyhow::anyhow!("Access is denied. (os error 5)"));
+    }
+    let line = format!(
+        "{} -Dlauncher.noJavaCheck=true -jar {} {}",
+        java_exe.display(),
+        launcher_file.display(),
+        args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+    );
+    let _ = fs::write(log, line);
+    Ok(Command::new(java_exe).spawn()?)
 }
 
 /// Copies the `bin` folder of Java, which is all the launcher runs from.

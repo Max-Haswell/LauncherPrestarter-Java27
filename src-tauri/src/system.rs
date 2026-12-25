@@ -33,6 +33,14 @@ pub fn lock_instance(store: &Path) -> Option<Option<File>> {
     }
 }
 
+/// Set by the checks when the system cannot tell.
+#[cfg(test)]
+pub static PRETEND_NO_FREE_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the checks: the texts a message box was asked to show.
+#[cfg(test)]
+pub static BOXES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Free bytes available on the disk of an existing folder, if the system can tell.
 #[cfg(windows)]
 pub fn free_space(dir: &Path) -> Option<u64> {
@@ -48,6 +56,10 @@ pub fn free_space(dir: &Path) -> Option<u64> {
         ) -> i32;
     }
 
+    #[cfg(test)]
+    if PRETEND_NO_FREE_SPACE.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0;
     // SAFETY: the path is null-terminated and `free` outlives the call; unused outputs may be null.
@@ -111,7 +123,7 @@ pub fn find_launcher_java(ours: &Path) -> Option<crate::runner::LauncherJava> {
 }
 
 /// `JAVA_VERSION="27.0.1.1"` → `Some("27.0.1.1")` in the `release` file of a Java.
-fn java_release_version(release: &str) -> Option<String> {
+pub fn java_release_version(release: &str) -> Option<String> {
     release.lines().find_map(|line| {
         let value = line.trim().strip_prefix("JAVA_VERSION=")?.trim().trim_matches('"');
         (!value.is_empty()).then(|| value.to_string())
@@ -183,6 +195,11 @@ fn format_utc(seconds: u64) -> String {
 /// Used when there is no window to show the error in.
 #[cfg(windows)]
 pub fn message_box(text: &str) {
+    #[cfg(test)]
+    {
+        BOXES.lock().unwrap().push(text.to_string());
+        return;
+    }
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(window: *const u8, text: *const u16, title: *const u16, kind: u32) -> i32;
@@ -197,6 +214,11 @@ pub fn message_box(text: &str) {
 
 #[cfg(not(windows))]
 pub fn message_box(text: &str) {
+    #[cfg(test)]
+    {
+        BOXES.lock().unwrap().push(text.to_string());
+        return;
+    }
     eprintln!("{text}");
 }
 

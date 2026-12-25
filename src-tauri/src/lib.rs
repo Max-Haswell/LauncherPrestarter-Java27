@@ -3,6 +3,8 @@ mod download;
 mod install;
 mod runner;
 mod system;
+#[cfg(test)]
+mod checks;
 
 use anyhow::Result;
 use std::{
@@ -18,6 +20,9 @@ use crate::{
     download::fetch_manifest,
     runner::{check_launcher_attached, remove_java_copies, spawn_launcher, LOG_FILE},
 };
+
+#[cfg(test)]
+use std::time::Duration as Duration;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
