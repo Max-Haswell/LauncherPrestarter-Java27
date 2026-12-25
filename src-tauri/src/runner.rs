@@ -56,6 +56,15 @@ pub fn check_launcher_attached() -> Result<()> {
 /// installs a working Java before anything else.
 pub const ARG_OUR_JAVA_FAILED: &str = "-Dprestarter.ownJavaFailed=true";
 
+/// `DirBridge` appends the project name to this parent directory.
+#[cfg(any(windows, test))]
+fn custom_dir_argument(store: &Path) -> Option<OsString> {
+    let parent = store.parent().filter(|path| !path.as_os_str().is_empty())?;
+    let mut argument = OsString::from("-Dlauncher.customdir=");
+    argument.push(parent.as_os_str());
+    Some(argument)
+}
+
 /// Start the launcher from this file with the installed Java, or with the Java of the
 /// installed launcher itself, if there is one.
 /// The caller must exit right away: a launcher update overwrites this file,
@@ -188,6 +197,14 @@ fn launcher_java(java_dir: &Path, system: Option<&LauncherJava>) -> Result<(Path
 fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path, ours_failed: bool) -> Result<Child> {
     let mut command = Command::new(java_exe);
     command.arg("-Dlauncher.noJavaCheck=true");
+    #[cfg(windows)]
+    if let Some(store) = log.parent() {
+        if let Some(custom_dir) = custom_dir_argument(store) {
+            // Keep the launcher in the same writable store as the prestarter, including a fallback store.
+            command.arg("-Dlauncher.usecustomdir=true");
+            command.arg(custom_dir);
+        }
+    }
     if ours_failed {
         command.arg(ARG_OUR_JAVA_FAILED);
     }
@@ -450,6 +467,15 @@ mod tests {
         assert!(!own_java_name("jre-27.0.1.1-winX64.json"));
         assert!(!own_java_name("jre-21.0.2-winX64"));
         assert!(!own_java_name("prestarter-tmp-1"));
+    }
+
+    #[test]
+    fn custom_directory_is_the_parent_of_the_store() {
+        let store = Path::new("parent").join("Haswell.Test");
+        let mut expected = OsString::from("-Dlauncher.customdir=");
+        expected.push("parent");
+        assert_eq!(custom_dir_argument(&store), Some(expected));
+        assert_eq!(custom_dir_argument(Path::new("Haswell.Test")), None);
     }
 
     #[test]

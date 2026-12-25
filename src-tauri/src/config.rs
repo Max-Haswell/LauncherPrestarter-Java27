@@ -405,8 +405,61 @@ pub fn java_dir_suffix() -> String {
     }
 }
 
-/// On Windows the launcher keeps its files in `C:\Games\<project>`, and Java lives there too.
-/// The project of this launcher is written in pieces so that it is not found by a search of the file.
+/// Create a store folder and check that it is actually writable. Merely creating a folder is not
+/// enough: an existing folder can still be read-only or protected by Windows.
+#[cfg(any(windows, test))]
+fn ensure_writable_store_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow!("Cannot create folder {}: {e}", dir.display()))?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe = dir.join(format!(".prestarter-write-{}-{unique}.tmp", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(anyhow!("Cannot write in folder {}: {e}", dir.display())),
+    }
+}
+
+#[cfg(test)]
+mod store_dir_tests {
+    use super::*;
+
+    #[test]
+    fn creates_a_missing_store_folder_and_checks_writability() {
+        let root = std::env::temp_dir().join(format!("prestarter-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Games").join("Haswell.Test");
+        ensure_writable_store_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+        // A second call must also work when the folder already exists.
+        ensure_writable_store_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe is removed");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn project_folder(parent: &Path) -> PathBuf {
+    // The project of this launcher is written in pieces so that it is not found by a search of the file.
+    let project = ['H', 'a', 's', 'w', 'e', 'l', 'l', '.', 'T', 'e', 's', 't'].iter().collect::<String>();
+    parent.join(project)
+}
+
+#[cfg(all(windows, not(test)))]
+fn default_store_dir() -> PathBuf {
+    let games = format!("{}{}{}", ['C', ':'].iter().collect::<String>(), std::path::MAIN_SEPARATOR, "Games");
+    project_folder(&PathBuf::from(games))
+}
+
+/// On Windows first try `C:\Games\<project>`. If Windows does not allow creating or writing
+/// there, try the folder of the current executable and then the per-user data folder. This keeps
+/// the usual location when possible without requiring administrator rights as a prerequisite.
 #[cfg(windows)]
 pub fn store_dir() -> Result<PathBuf> {
     #[cfg(test)]
@@ -414,13 +467,36 @@ pub fn store_dir() -> Result<PathBuf> {
     #[cfg(not(test))]
     #[allow(unreachable_code)]
     {
-    let games = format!("{}{}{}", ['C', ':'].iter().collect::<String>(), std::path::MAIN_SEPARATOR, "Games");
-    let project = ['H', 'a', 's', 'w', 'e', 'l', 'l', '.', 'T', 'e', 's', 't'].iter().collect::<String>();
-    let dir = PathBuf::from(games).join(project);
-    if !dir.is_dir() {
-        anyhow::bail!("The folder {} does not exist. Install the launcher first", dir.display());
-    }
-    Ok(dir)
+        let preferred = default_store_dir();
+        let mut candidates = vec![preferred.clone()];
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(folder) = executable.parent() {
+                // DirBridge appends the project name to launcher.customdir, so every
+                // candidate must end in that same folder name.
+                candidates.push(project_folder(folder));
+            }
+        }
+        if let Some(data) = dirs_next::data_dir() {
+            candidates.push(project_folder(&data));
+        }
+        let mut unique = Vec::new();
+        for dir in candidates {
+            if !unique.contains(&dir) {
+                unique.push(dir);
+            }
+        }
+        let mut errors = Vec::new();
+        for dir in unique {
+            match ensure_writable_store_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) => errors.push(format!("{}: {e:#}", dir.display())),
+            }
+        }
+        Err(anyhow!(
+            "Cannot use the folder {}: {}",
+            preferred.display(),
+            errors.join("; ")
+        ))
     }
 }
 

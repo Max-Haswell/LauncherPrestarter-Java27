@@ -48,7 +48,7 @@ python sign-java.py sign prestarter-signing.key updates/java27
 
 ## Где лежит Java у игрока
 
-Windows: `C:\Games\Haswell.Test\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Test` лаунчер использует для своих файлов. Java в `updates` престартер не удаляет, заменяет только папку той же версии.
+Windows: `C:\Games\Haswell.Test\updates\jre-<версия>-winX64` (например, `jre-27.0.1.1-winX64`), на ARM — `-winArm64`. Папку `C:\Games\Haswell.Test` лаунчер использует для своих файлов. Престартер создаёт отсутствующий каталог автоматически. Если Windows запрещает запись в корень `C:\`, он пробует папку `Haswell.Test` рядом с текущим executable, затем per-user каталог `%APPDATA%\Haswell.Test`. Для постоянного использования `C:\Games` нужно предоставить пользователю права на запись или выполнить установку с повышенными правами. Java в `updates` престартер не удаляет, заменяет только папку той же версии.
 
 Linux и macOS: папка `GravitLauncherStore/updates` в пользовательских данных.
 

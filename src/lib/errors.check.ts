@@ -12,7 +12,7 @@ const report = (message: string, kind: string, explanation: RegExp, reinstall: b
     }
 };
 
-report("Request failed: https://x (404 Not Found)", "missing", /нет файлов|not on the server/, false);
+report("Request failed: https://x (404 Not Found)", "missing", /404/, false);
 report("Cannot replace the old Java. Close the launcher and the game, then retry", "busy", /занята|in use/, false);
 report("Cannot move Java into place. Close the launcher and the game, then retry", "busy", /занята|in use/, false);
 report("Cannot unpack C:\\Games\\Haswell.Test\\a.dll: Access is denied. (os error 5)", "locked", /Переустановить|Reinstall/, true);
@@ -27,7 +27,7 @@ if (
 ) {
     throw new Error("Wrong decision about the installed Java");
 }
-report("Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)", "access", /администратора|administrator/, false);
+report("Cannot use the folder C:\\Games\\Haswell.Test: Access is denied. (os error 5)", "access", /другую доступную папку|another available folder/, false);
 // A player is never asked to delete anything by hand.
 for (const message of [
     "Cannot unpack C:\\Games\\Haswell.Test\\a.dll: Access is denied. (os error 5)",

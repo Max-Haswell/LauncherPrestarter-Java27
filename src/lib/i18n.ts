@@ -71,7 +71,7 @@ export function canStartOver(message: string) {
 /** Plain explanations for the player; the technical text is shown below them. */
 const errors = {
     ru: {
-        missing: "На сервере пока нет файлов Java.",
+        missing: "Сервер вернул 404 при получении файлов Java. Проверьте адрес сервера и опубликованные файлы.",
         damaged: "Java скачалась с ошибкой. Попробуйте ещё раз.",
         offline: "Не удалось связаться с сервером. Проверьте интернет.",
         empty: "Java установлена, но в этом файле нет лаунчера.",
@@ -80,12 +80,12 @@ const errors = {
         space: "Не хватает места на диске. Освободите немного и повторите.",
         untrusted: "Файлы Java на сервере не прошли проверку. Сообщите администрации.",
         nostart: "Лаунчер не запустился. Нажмите «Повторить» или «Переустановить Java».",
-        locked: "Не удалось записать файлы Java. Закройте игру и нажмите «Переустановить Java» или «Повторить». Если не поможет, отключите антивирус.",
-        access: "Нет доступа к папке игры. Нажмите «Повторить», а затем запустите лаунчер от имени администратора.",
+        locked: "Не удалось записать файлы Java. Закройте игру и нажмите «Переустановить Java» или «Повторить». Если ошибка повторится, пришлите лог.",
+        access: "Нет доступа к папке игры. Нажмите «Повторить»: престартер попытается использовать другую доступную папку. Если ошибка повторится, предоставьте права на запись или запустите установку от имени администратора.",
         other: "Не удалось подготовить Java. Нажмите «Повторить»; если не поможет, пришлите ошибку администрации.",
     },
     en: {
-        missing: "The Java files are not on the server yet.",
+        missing: "The server returned 404 while fetching Java files. Check the server address and published files.",
         damaged: "Java was not downloaded correctly. Please try again.",
         offline: "Cannot reach the server. Check your internet connection.",
         empty: "Java is installed, but this file has no launcher inside.",
@@ -94,8 +94,8 @@ const errors = {
         space: "Not enough disk space. Free up some and try again.",
         untrusted: "The Java files on the server failed the check. Tell the administration.",
         nostart: "The launcher did not start. Press Retry or “Reinstall Java”.",
-        locked: "Could not write the Java files. Close the game and press “Reinstall Java” or Retry. If that does not help, turn the antivirus off.",
-        access: "No access to the game folder. Press Retry, then run the launcher as administrator.",
+        locked: "Could not write the Java files. Close the game and press “Reinstall Java” or Retry. If it persists, send the log.",
+        access: "No access to the game folder. Press Retry: the prestarter will try another available folder. If it persists, grant write permission or run the installation as administrator.",
         other: "Could not prepare Java. Press Retry; if that does not help, send this error to the administration.",
     },
 };
