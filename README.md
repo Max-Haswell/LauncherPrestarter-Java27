@@ -54,9 +54,7 @@ Linux и macOS: папка `GravitLauncherStore/updates` в пользовате
 
 ## Адрес сервера
 
-Адрес задаётся при сборке переменной `PRESTARTER_JAVA_URL`, например `https://launcher.example.com/java27`. Без неё сборка не запустится. Для `http://` дополнительно нужна `PRESTARTER_ALLOW_HTTP=1`, но это небезопасно: при перехвате трафика можно подменить и Java, и контрольную сумму.
-
-В GitHub Actions задайте переменную репозитория `PRESTARTER_JAVA_URL` или поле `java_url` при запуске.
+Адрес задаётся при сборке переменной `PRESTARTER_JAVA_URL`, например `https://launcher.example.com/java27`. В GitHub Actions по умолчанию используется `https://haswell.tech/v27/java27`; можно переопределить его переменной репозитория `PRESTARTER_JAVA_URL` или полем `java_url` при ручном запуске. Для `http://` дополнительно нужна `PRESTARTER_ALLOW_HTTP=1`, но это небезопасно: при перехвате трафика можно подменить и Java, и контрольную сумму.
 
 ## Подключение к LaunchServer
 
