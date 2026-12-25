@@ -90,7 +90,7 @@ impl Scene {
         fs::write(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"), b"exe").unwrap();
         // The installed launcher is beside the game folder in a real scene as well.
         fs::write(root.join("HaswellTest.exe"), b"exe").unwrap();
-        let log = store.join("prestarter-launcher.log");
+        let log = store.join("logs").join("prestarter-launcher.log");
         let holder = Arc::new(SceneHolder { store: store.clone(), system: system.clone() });
         Scene { root, store, system, log, holder }
     }
@@ -213,7 +213,7 @@ impl Scene {
     }
 
     fn prestarter_log(&self) -> String {
-        fs::read_to_string(self.store.join("prestarter.log")).unwrap_or_default()
+        fs::read_to_string(self.store.join("logs").join("prestarter.log")).unwrap_or_default()
     }
 
     fn our_folder(&self, version: &str) -> PathBuf {
@@ -402,6 +402,49 @@ fn installs_java_from_the_server_and_starts_it() {
 }
 
 #[test]
+fn keeps_all_logs_and_previous_output_in_the_logs_folder() {
+    let s = Scene::new("logs");
+    s.offer("27.0.1.1", false);
+    s.start(false, false, false).unwrap();
+    assert!(s.log.starts_with(s.store.join("logs")));
+    assert!(!s.store.join("prestarter-launcher.log").exists());
+
+    let store = s.store.clone();
+    pretend(move || system::log(&store, "report in the logs folder"));
+    assert!(s.store.join("logs/prestarter.log").is_file());
+    assert!(!s.store.join("prestarter.log").exists());
+
+    s.start(false, false, false).unwrap();
+    let previous = s.store.join("logs/prestarter-launcher.previous.log");
+    assert!(previous.is_file(), "the preceding launcher output is kept");
+    assert!(fs::read_to_string(previous).unwrap().contains("jre-27"));
+
+    s.start(false, false, false).unwrap();
+    assert!(s.store.join("logs/prestarter-launcher.previous-2.log").is_file(), "older output is not overwritten");
+    assert!(previous.is_file());
+}
+
+#[test]
+fn moves_legacy_logs_into_the_logs_folder_without_overwriting() {
+    let s = Scene::new("legacy-logs");
+    fs::create_dir_all(s.store.join("logs")).unwrap();
+    fs::write(s.store.join("logs/prestarter.log"), "new prestarter").unwrap();
+    fs::write(s.store.join("prestarter.log"), "old prestarter").unwrap();
+    fs::write(s.store.join("prestarter-launcher.log"), "old launcher").unwrap();
+    fs::write(s.store.join("prestarter-launcher.previous.log"), "old previous").unwrap();
+    let store = s.store.clone();
+    pretend(move || system::prepare_logs(&store));
+
+    assert_eq!(fs::read_to_string(s.store.join("logs/prestarter.log")).unwrap(), "new prestarter");
+    assert_eq!(fs::read_to_string(s.store.join("logs/prestarter.legacy-1.log")).unwrap(), "old prestarter");
+    assert_eq!(fs::read_to_string(s.store.join("logs/prestarter-launcher.log")).unwrap(), "old launcher");
+    assert_eq!(fs::read_to_string(s.store.join("logs/prestarter-launcher.previous.log")).unwrap(), "old previous");
+    assert!(!s.store.join("prestarter.log").exists());
+    assert!(!s.store.join("prestarter-launcher.log").exists());
+    assert!(!s.store.join("prestarter-launcher.previous.log").exists());
+}
+
+#[test]
 fn starts_with_java_of_the_installed_launcher_if_server_is_unreachable() {
     let s = Scene::new("offline-system");
     let home = s.system_java("27.0.1.1");
@@ -498,7 +541,9 @@ fn failed_java_is_forgotten_and_its_folder_removed() {
     let expected = format!("Cannot start the launcher: Cannot start {}: Access is denied", s.program(&s.our_folder("27.0.1.1")));
     assert_eq!(error, expected);
     assert!(!s.store.join("prestarter-java27.json").exists(), "the Java that cannot start is forgotten");
-    assert!(!s.store.join("updates").join(format!("jre-own-{}", std::process::id())).exists(), "its folder is removed");
+    let copy_name = format!("jre-own-{}", std::process::id());
+    assert!(!s.store.join(&copy_name).exists(), "no second runtime is created in the game folder");
+    assert!(!s.store.join("updates").join(copy_name).exists(), "no second runtime is created in updates");
 }
 
 #[test]

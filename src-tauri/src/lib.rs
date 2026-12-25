@@ -18,7 +18,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     config::{java_urls, platform, store_dir, PUBLIC_KEY},
     download::fetch_manifest,
-    runner::{check_launcher_attached, remove_java_copies, spawn_launcher, LOG_FILE},
+    runner::{check_launcher_attached, launcher_log, remove_java_copies, spawn_launcher},
 };
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -118,6 +118,7 @@ fn prepare_and_launch(
         Ok(store) => store,
         Err(e) => return Err(anyhow::Error::msg(format!("{e:#}"))),
     };
+    system::prepare_logs(&store);
     // A start of a test without a scene: its own folder, nothing of a scene.
     #[cfg(test)]
     let _folder_of_its_own = store_dir().ok();
@@ -280,7 +281,7 @@ pub(crate) fn update_and_spawn(
 
     report(Step::Running);
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
-    let log = store.join(LOG_FILE);
+    let log = launcher_log(store);
     // Java that cannot even be started is downloaded again next time. If that does not help,
     // the Java of an installed launcher is the way out.
     let system = system::find_launcher_java(store).filter(|_| use_system);
@@ -347,7 +348,7 @@ fn launch_with_system_java(
     report(Step::Running);
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
     system::log(store, &format!("Starting with the Java in {}", system.java_home.display()));
-    let log = store.join(LOG_FILE);
+    let log = launcher_log(store);
     if ours_failed {
         // Our Java failed before: use the installed launcher's Java and tell the launcher to
         // install a working Java of ours itself. Do not require our damaged Java to still exist.
@@ -383,7 +384,7 @@ fn launch_with_existing_java(
 ) -> Result<()> {
     report(Step::Running);
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
-    let log = store.join(LOG_FILE);
+    let log = launcher_log(store);
     system::log(store, &format!("Starting with the existing Java in {}", java_home.display()));
     runner::spawn_existing_launcher(java_home, None, &log, ours_failed)
         .map(|_| ())
@@ -429,6 +430,7 @@ fn launch_only_installed_java(min_time: Duration, report: &dyn Fn(Step)) -> Resu
         Ok(store) => store,
         Err(e) => return Err(anyhow::Error::msg(format!("{e:#}"))),
     };
+    system::prepare_logs(&store);
     #[cfg(test)]
     if !config::may_touch(&store) {
         // A start of another test: nothing is done at all.
@@ -447,7 +449,7 @@ fn launch_only_installed_java(min_time: Duration, report: &dyn Fn(Step)) -> Resu
     report(Step::Running);
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
     system::log(&store, &format!("The player asked for it: starting with the Java in {}", system.java_home.display()));
-    spawn_launcher(&system.java_home, Some(&system), &store.join(LOG_FILE), false)
+    spawn_launcher(&system.java_home, Some(&system), &launcher_log(&store), false)
         .map(|_| ())
         .map_err(|e| e.context(NOT_STARTED))
 }
@@ -479,7 +481,7 @@ fn set_language(language: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Show the folder with the logs.
+/// Show the folder with all prestarter and launcher logs.
 #[tauri::command]
 fn open_logs(app_handle: tauri::AppHandle) -> Result<(), String> {
     let store = store_dir().map_err(|e| e.to_string())?;
@@ -487,9 +489,12 @@ fn open_logs(app_handle: tauri::AppHandle) -> Result<(), String> {
     if !config::may_touch(&store) {
         return Ok(());
     }
+    system::prepare_logs(&store);
+    let logs = system::log_dir(&store);
+    std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     app_handle
         .opener()
-        .open_path(store.to_string_lossy(), None::<&str>)
+        .open_path(logs.to_string_lossy(), None::<&str>)
         .map_err(|e| e.to_string())
 }
 

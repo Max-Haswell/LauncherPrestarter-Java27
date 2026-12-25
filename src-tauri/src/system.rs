@@ -13,7 +13,55 @@ use std::{
 const LOCK_FILE: &str = "prestarter.lock";
 /// Errors of the prestarter itself. The launcher has a log of its own.
 pub const PRESTARTER_LOG: &str = "prestarter.log";
+/// Every log and report of the prestarter is kept in this directory inside the game store.
+pub const LOG_DIR: &str = "logs";
 const MAX_LOG_SIZE: u64 = 100_000;
+
+/// The directory for all prestarter and launcher logs, including previous launcher output.
+pub fn log_dir(store: &Path) -> std::path::PathBuf {
+    store.join(LOG_DIR)
+}
+
+/// Create the log directory and move logs written by older versions into it.
+/// Existing logs are never overwritten: if a name is already used, the older file gets a
+/// `.legacy-N.log` name. A file that is still locked is left for the next start.
+pub fn prepare_logs(store: &Path) {
+    #[cfg(test)]
+    if !crate::config::may_touch(store) {
+        return;
+    }
+    let directory = log_dir(store);
+    if fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    for name in [PRESTARTER_LOG, "prestarter-launcher.log", "prestarter-launcher.previous.log"] {
+        let source = store.join(name);
+        if !source.is_file() {
+            continue;
+        }
+        let direct = directory.join(name);
+        let destination = if direct.exists() {
+            let stem = name.strip_suffix(".log").unwrap_or(name);
+            let mut number = 1;
+            loop {
+                let candidate = directory.join(format!("{stem}.legacy-{number}.log"));
+                if !candidate.exists() {
+                    break candidate;
+                }
+                number += 1;
+            }
+        } else {
+            direct
+        };
+        move_legacy_log(&source, &destination);
+    }
+}
+
+fn move_legacy_log(source: &Path, destination: &Path) {
+    // In particular, do not copy over an open launcher log: if Windows refuses the rename,
+    // leave the original untouched and try again on the next start.
+    let _ = fs::rename(source, destination);
+}
 
 /// `None` if another prestarter is already working. The returned file keeps the lock.
 /// A lock that cannot be created does not stop the launch.
@@ -309,18 +357,18 @@ pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool 
     java_release_version(&lines.join("\n")).is_some_and(|version| version == offered.version)
 }
 
-/// Append a line with the time and version to `prestarter.log`.
+/// Append a line with the time and version to `logs/prestarter.log`.
 pub fn log(store: &Path, message: &str) {
     #[cfg(test)]
     if !crate::config::may_touch(store) {
         return;
     }
-    let too_big = fs::metadata(store.join(PRESTARTER_LOG)).is_ok_and(|m| m.len() > MAX_LOG_SIZE);
+    let too_big = fs::metadata(log_dir(store).join(PRESTARTER_LOG)).is_ok_and(|m| m.len() > MAX_LOG_SIZE);
     append_line(store, PRESTARTER_LOG, too_big, message);
 }
 
-/// The same in the folder `prestarter-folder-cannot-be-used` beside this file, for the case
-/// that the folder of the game itself cannot be used: the reason is never lost.
+/// The same in the `logs` folder of `prestarter-folder-cannot-be-used` beside this file, for the
+/// case that the folder of the game itself cannot be used: the reason is never lost.
 pub fn log_beside_this_file(message: &str) {
     append_line(Path::new("prestarter-folder-cannot-be-used"), PRESTARTER_LOG, false, message);
 }
@@ -330,8 +378,9 @@ fn append_line(store: &Path, name: &str, too_big: bool, message: &str) {
     if !crate::config::may_touch(store) {
         return;
     }
-    let path = store.join(name);
-    let _ = fs::create_dir_all(store);
+    let directory = log_dir(store);
+    let path = directory.join(name);
+    let _ = fs::create_dir_all(&directory);
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(!too_big)
