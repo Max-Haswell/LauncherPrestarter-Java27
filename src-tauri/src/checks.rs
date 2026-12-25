@@ -549,8 +549,10 @@ fn cleaner_leaves_java_alone() {
     let s = Scene::new("clean");
     let updates = s.store.join("updates");
     fs::create_dir_all(updates.join(format!("jre-27.0.1.1-{}/bin", config::java_dir_suffix()))).unwrap();
+    // New copies live beside updates, while older copies may still be inside it.
     fs::create_dir_all(updates.join("jre-own-2/bin")).unwrap();
-    fs::create_dir_all(updates.join(format!("jre-own-{}/bin", std::process::id()))).unwrap();
+    fs::create_dir_all(s.store.join("jre-own-3/bin")).unwrap();
+    fs::create_dir_all(s.store.join(format!("jre-own-{}/bin", std::process::id()))).unwrap();
     fs::create_dir_all(s.store.join("prestarter-tmp-7/unpacked")).unwrap();
     fs::create_dir_all(s.store.join("prestarter-replaced-7")).unwrap();
     let store = s.store.clone();
@@ -560,7 +562,8 @@ fn cleaner_leaves_java_alone() {
     });
     assert!(updates.join(format!("jre-27.0.1.1-{}/bin", config::java_dir_suffix())).is_dir());
     assert!(!updates.join("jre-own-2").exists());
-    assert!(updates.join(format!("jre-own-{}", std::process::id())).exists());
+    assert!(!s.store.join("jre-own-3").exists());
+    assert!(s.store.join(format!("jre-own-{}", std::process::id())).exists());
     assert!(!s.store.join("prestarter-tmp-7").exists());
     assert!(!s.store.join("prestarter-replaced-7").exists());
 }

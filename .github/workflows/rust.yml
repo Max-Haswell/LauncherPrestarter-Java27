@@ -160,6 +160,15 @@ jobs:
           yarn build
           cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --test-threads=1
 
+      - name: Check and test (Windows)
+        # The Windows runner also exercises the real copied-process cleanup regression.
+        if: matrix.os == 'windows-latest'
+        env:
+          PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27
+          PRESTARTER_ALLOW_HTTP: '1'
+          PRESTARTER_PUBLIC_KEY: ''
+        run: cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --test-threads=1
+
       - name: Build (tauri, target ${{ matrix.target }})
         run: yarn tauri build --target ${{ matrix.target }}
 

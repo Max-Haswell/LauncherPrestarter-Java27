@@ -18,6 +18,9 @@ pub type Started = Option<Child>;
 pub const LOG_FILE: &str = "prestarter-launcher.log";
 /// A copy of this file that the launcher runs from, e.g. `prestarter-own-Launcher.exe`.
 pub const OWN_COPY: &str = "prestarter-own-";
+/// A temporary copy of a Java runtime. It is kept outside `updates`: the launcher treats every
+/// directory there as a server-managed update, including our temporary `jre-own-*` copies.
+const OWN_JAVA_PREFIX: &str = "jre-own-";
 /// The record of the Java this prestarter installed (written by `install`).
 pub const OUR_JAVA_FILE: &str = "prestarter-java27.json";
 
@@ -29,6 +32,20 @@ pub struct LauncherJava {
 
 pub fn java_executable_file(java_dir: &Path) -> PathBuf {
     java_dir.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" })
+}
+
+/// A temporary runtime belongs beside `updates`, never inside it. In particular, a copy named
+/// `updates/jre-own-19560` makes the Java launcher ask LaunchServer for that directory.
+fn own_java_copy_folder(store: &Path, pid: u32) -> PathBuf {
+    store.join(format!("{OWN_JAVA_PREFIX}{pid}"))
+}
+
+fn own_java_copy_pid(path: &Path) -> Option<u32> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix(OWN_JAVA_PREFIX)?
+        .parse()
+        .ok()
 }
 
 /// LaunchServer appends the launcher JAR to the prestarter. The file from a release has none.
@@ -100,7 +117,11 @@ fn spawn_launcher_impl(
         // The checks keep the copy beside the log, as the Windows launcher start does.
         let copy = system.and_then(|_| copy_of_this_file(log.parent().unwrap_or(Path::new(""))));
         // The command names the Java of the launcher, if it is the one.
-        let (java_exe, _) = launcher_java(java_dir, system.filter(|_| copy.is_none() || ours_failed))?;
+        let (java_exe, _) = launcher_java(
+            java_dir,
+            system.filter(|_| copy.is_none() || ours_failed),
+            log.parent().unwrap_or(Path::new("")),
+        )?;
         let launcher_file = copy.clone().unwrap_or(current_exe);
         let started = start_launcher(&java_exe, &launcher_file, &args, log, ours_failed)
             .map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
@@ -115,12 +136,16 @@ fn spawn_launcher_impl(
     }
     #[cfg(not(test))]
     {
-        let (java_exe, folder) = launcher_java(java_dir, system.filter(|_| !ours_failed))?;
+        let (java_exe, folder) = launcher_java(
+            java_dir,
+            system.filter(|_| !ours_failed),
+            store_of_log(log),
+        )?;
         let current_exe = env::current_exe()?;
         // The copy of this file keeps the name of the launcher, e.g. `prestarter-own-Haswell.Test.exe`:
         // the launcher knows itself by it.
         #[cfg(windows)]
-        if let Some((launcher, folder)) = launcher_beside_store(store_of_log(log)) {
+        if let Some((launcher, _)) = launcher_beside_store(store_of_log(log)) {
             let renamed = store_of_log(log).join(format!("{OWN_COPY}{launcher}"));
             if fs::copy(&current_exe, &renamed).is_ok() {
                 let started = start_launcher(&java_exe, &renamed, &args_of_this_process(), log, ours_failed);
@@ -192,24 +217,39 @@ fn spawn_launcher_impl(
 
 /// The Java to start the launcher with: its own, the one of the installed launcher, or a copy.
 #[cfg(not(test))]
-fn launcher_java(java_dir: &Path, system: Option<&LauncherJava>) -> Result<(PathBuf, Option<PathBuf>)> {
+fn launcher_java(
+    java_dir: &Path,
+    system: Option<&LauncherJava>,
+    store: &Path,
+) -> Result<(PathBuf, Option<PathBuf>)> {
     if let Some(system) = system {
         return Ok((java_executable_file(&system.java_home), None));
     }
     if cfg!(windows) {
         // The copy lies beside Java, where a player who is allowed to run the game may write.
+        // It must not lie in `updates`: DirBridge would ask the server to update that temporary
+        // directory as though it were a Java downloaded by the launcher.
         // If that is refused as well, Java itself is tried: the player must get the game, not an error.
-        let own_folder = java_dir.with_file_name(format!("jre-own-{}", std::process::id()));
-        if copy_java(java_dir, &own_folder).is_ok() {
+        let own_folder = own_java_copy_folder(store, std::process::id());
+        let existed = own_folder.exists();
+        if !existed && copy_java(java_dir, &own_folder).is_ok() {
             return Ok((java_executable_file(&own_folder), Some(own_folder)));
         }
-        let _ = fs::remove_dir_all(&own_folder);
+        // Only remove a folder that this attempt created. An existing copy may belong to a
+        // launcher that is still running, even if its Prestarter PID has been reused.
+        if !existed {
+            let _ = fs::remove_dir_all(&own_folder);
+        }
     }
     Ok((java_executable_file(java_dir), None))
 }
 
 #[cfg(test)]
-fn launcher_java(java_dir: &Path, system: Option<&LauncherJava>) -> Result<(PathBuf, Option<PathBuf>)> {
+fn launcher_java(
+    java_dir: &Path,
+    system: Option<&LauncherJava>,
+    _store: &Path,
+) -> Result<(PathBuf, Option<PathBuf>)> {
     // No `bin` folder is copied in the checks.
     match system {
         Some(system) => Ok((java_executable_file(&system.java_home), None)),
@@ -430,47 +470,171 @@ fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
     fs::copy(&current_exe, &copy).ok().map(|_| copy)
 }
 
-/// Folders in `updates` that start with `jre-own-<number of a prestarter that is gone>`.
-pub fn old_java_copies(names: &[OsString], own: &str, running: impl Fn(u32) -> bool) -> Vec<OsString> {
-    names
-        .iter()
-        .filter(|name| {
-            let name = name.to_string_lossy();
-            let pid = name.strip_prefix("jre-own-").and_then(|pid| pid.parse::<u32>().ok());
-            pid.is_some_and(|pid| name != own && !running(pid))
-        })
-        .cloned()
-        .collect()
+/// Remove temporary Java copies only when no running Java executable belongs to them.
+/// New copies are beside `updates`; the second scan also handles copies made by older versions.
+fn remove_java_copies_in(store: &Path, in_use: impl Fn(&Path) -> bool) {
+    for directory in [store.to_path_buf(), store.join("updates")] {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                || own_java_copy_pid(&path).is_none()
+            {
+                continue;
+            }
+            if !in_use(&path) {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
 }
 
 /// Java folders of launcher starts that are over.
+#[cfg(not(test))]
 pub fn remove_java_copies(store: &Path) {
-    #[cfg(test)]
-    if !crate::config::may_touch(store) {
+    remove_java_copies_in(store, java_copy_in_use);
+}
+
+#[cfg(test)]
+pub fn remove_java_copies(store: &Path) {
+    if !crate::config::may_touch(store) || !crate::config::in_pretend() {
         return;
     }
-    // In the checks only what the scene itself brought is looked at: never a folder named like a
-    // Java of this computer, and never a number of a program that could be alive.
-    #[cfg(test)]
-    let pretend = if crate::config::in_pretend() {
-        true
-    } else {
-        return;
-    };
-    #[cfg(not(test))]
-    let pretend = false;
-    let own = format!("jre-own-{}", std::process::id());
-    let Ok(entries) = fs::read_dir(store.join("updates")) else {
-        return;
-    };
-    let names: Vec<OsString> = entries.flatten().map(|entry| entry.file_name()).collect();
-    let names: Vec<OsString> = names
-        .into_iter()
-        .filter(|name| !pretend || name.to_str().is_some_and(|name| name.starts_with("jre-own-") && name["jre-own-".len()..].parse::<u32>().is_ok_and(|pid| pid < 5)))
-        .collect();
-    for name in old_java_copies(&names, &own, |pid| !pretend && process_running(pid)) {
-        let _ = fs::remove_dir_all(store.join("updates").join(name));
+    // A scene may contain only its own low-numbered pretend processes. A high number can be a
+    // real process on the computer and must never be used as a reason to delete a folder.
+    remove_java_copies_in(store, |path| {
+        own_java_copy_pid(path).is_none_or(|pid| pid >= 5 || process_running(pid))
+    });
+}
+
+#[cfg(not(test))]
+fn java_copy_in_use(copy: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_java_copy_in_use(copy)
     }
+    #[cfg(not(windows))]
+    {
+        // Copies are made only on Windows. Keep the old PID-based behavior for a copy that an
+        // older version may have left on another platform.
+        own_java_copy_pid(copy).is_some_and(process_running)
+    }
+}
+
+/// Whether a running Java executable is the `javaw.exe` or `java.exe` of this exact copy.
+/// Looking at the executable path, rather than at the Prestarter PID, is essential: Prestarter
+/// exits immediately after spawning the launcher, while that Java keeps running.
+#[cfg(windows)]
+fn windows_java_copy_in_use(copy: &Path) -> bool {
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct ProcessEntryW {
+        dwSize: u32,
+        cntUsage: u32,
+        th32ProcessID: u32,
+        th32DefaultHeapID: usize,
+        th32ModuleID: u32,
+        cntThreads: u32,
+        th32ParentProcessID: u32,
+        pcPriClassBase: i32,
+        dwFlags: u32,
+        szExeFile: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut std::ffi::c_void;
+        fn Process32FirstW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntryW) -> i32;
+        fn Process32NextW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntryW) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn QueryFullProcessImageNameW(
+            process: *mut std::ffi::c_void,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_NO_MORE_FILES: u32 = 18;
+
+    // SAFETY: the snapshot and process handles are closed on every exit. The entry is zeroed and
+    // its required size is supplied before the first Process32 call.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == -1isize as *mut std::ffi::c_void {
+            // If processes cannot be enumerated, cleanup must not risk a live runtime.
+            return true;
+        }
+        let mut entry: ProcessEntryW = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<ProcessEntryW>() as u32;
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            let error = GetLastError();
+            CloseHandle(snapshot);
+            return error != ERROR_NO_MORE_FILES;
+        }
+
+        let mut in_use = false;
+        loop {
+            let name_len = entry
+                .szExeFile
+                .iter()
+                .position(|character| *character == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+            let is_java = name.eq_ignore_ascii_case("java.exe")
+                || name.eq_ignore_ascii_case("javaw.exe");
+            if is_java {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                if process.is_null() {
+                    // A Java process we cannot inspect is a reason to keep every copy.
+                    in_use = true;
+                    break;
+                }
+                let mut buffer = vec![0u16; 32_768];
+                let mut length = buffer.len() as u32;
+                let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length);
+                CloseHandle(process);
+                if ok == 0 {
+                    in_use = true;
+                    break;
+                }
+                buffer.truncate(length as usize);
+                let image = PathBuf::from(OsString::from_wide(&buffer));
+                if windows_same_path(&image, &java_executable_file(copy))
+                    || windows_same_path(&image, &copy.join("bin").join("java.exe"))
+                {
+                    in_use = true;
+                    break;
+                }
+            }
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                if GetLastError() != ERROR_NO_MORE_FILES {
+                    in_use = true;
+                }
+                break;
+            }
+        }
+        CloseHandle(snapshot);
+        in_use
+    }
+}
+
+#[cfg(windows)]
+fn windows_same_path(left: &Path, right: &Path) -> bool {
+    fn normalized(path: &Path) -> String {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let text = path.to_string_lossy().replace('/', "\\");
+        // Canonical Windows paths may have the `\\?\\` prefix on only one side.
+        text.strip_prefix("\\\\?\\").unwrap_or(&text).to_string().to_ascii_lowercase()
+    }
+    normalized(left) == normalized(right)
 }
 
 #[cfg(windows)]
@@ -501,6 +665,17 @@ fn process_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    struct RunningChild(std::process::Child);
+
+    #[cfg(windows)]
+    impl Drop for RunningChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     #[test]
     fn knows_the_java_folders_of_this_prestarter() {
@@ -546,14 +721,76 @@ mod tests {
     }
 
     #[test]
-    fn removes_java_folders_of_finished_starts_only() {
-        let numbered = |prefix: &str, number: u32| format!("{prefix}{number}");
-        let versioned = format!("jre-27.0.1.1-{}", crate::config::java_dir_suffix());
-        let names: Vec<OsString> = [numbered("jre-own-", 10), numbered("jre-own-", 11), numbered("jre-own-", 12), versioned, numbered("jre-own-", 13)]
-            .iter()
-            .map(OsString::from)
-            .collect();
-        let old = old_java_copies(&names, &numbered("jre-own-", 12), |pid| pid == 11);
-        assert_eq!(old, vec![OsString::from(numbered("jre-own-", 10)), OsString::from(numbered("jre-own-", 13))]);
+    fn temporary_java_copy_is_outside_the_server_updates() {
+        let store = Path::new("parent").join("Haswell.Test");
+        let copy = own_java_copy_folder(&store, 19_560);
+        assert_eq!(copy, store.join("jre-own-19560"));
+        assert!(!copy.starts_with(store.join("updates")));
+        assert_eq!(own_java_copy_pid(&copy), Some(19_560));
+    }
+
+    #[test]
+    fn cleanup_checks_the_running_copy_not_the_prestarter_pid() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let active = root.join("jre-own-10");
+        let stale = root.join("jre-own-11");
+        let legacy = root.join("updates/jre-own-12");
+        let versioned = root.join("updates/jre-27.0.1.1-winX64");
+        for directory in [&active, &stale, &legacy, &versioned] {
+            fs::create_dir_all(directory.join("bin")).unwrap();
+        }
+
+        // PID 10 is the old Prestarter, but its Java is still running. PID 11 is only a stale
+        // folder; the old location under `updates` is cleaned too.
+        remove_java_copies_in(&root, |path| path == active.as_path());
+        assert!(active.join("bin").is_dir(), "the running copy stays available");
+        assert!(!stale.exists());
+        assert!(!legacy.exists());
+        assert!(versioned.join("bin").is_dir(), "server Java is not a temporary copy");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_preserves_a_running_copied_executable() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-windows-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("updates/jre-27.0.1.1-winX64");
+        let active = own_java_copy_folder(&root, 10);
+        let stale = own_java_copy_folder(&root, 11);
+        let executable = java_executable_file(&source);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::create_dir_all(source.join("lib")).unwrap();
+        fs::write(source.join("lib/jvm.cfg"), b"-server").unwrap();
+        let command_shell = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32\\cmd.exe"));
+        fs::copy(command_shell, &executable).unwrap();
+        copy_java(&source, &active).unwrap();
+        copy_java(&source, &stale).unwrap();
+
+        // cmd.exe is copied under the name javaw.exe. This gives the Windows process API a real
+        // executable whose image path is inside the temporary runtime, without needing a JDK in
+        // the test runner. The command keeps it alive until the test has checked cleanup.
+        let child = Command::new(java_executable_file(&active))
+            .args(["/c", "ping -n 60 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = RunningChild(child);
+        assert!(windows_java_copy_in_use(&active), "the copied executable was not found");
+        remove_java_copies_in(&root, windows_java_copy_in_use);
+        assert!(active.join("bin").is_dir(), "cleanup removed a live runtime");
+        assert!(!stale.exists(), "cleanup kept an unused runtime");
+
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        remove_java_copies_in(&root, windows_java_copy_in_use);
+        assert!(!active.exists(), "cleanup did not remove the finished runtime");
+        drop(child);
+        fs::remove_dir_all(root).unwrap();
     }
 }
