@@ -504,8 +504,9 @@ pub fn remove_java_copies(store: &Path) {
     }
     // A scene may contain only its own low-numbered pretend processes. A high number can be a
     // real process on the computer and must never be used as a reason to delete a folder.
+    let own_pid = std::process::id();
     remove_java_copies_in(store, |path| {
-        own_java_copy_pid(path).is_none_or(|pid| pid >= 5 || process_running(pid))
+        own_java_copy_pid(path).is_none_or(|pid| pid >= 5 || pid == own_pid)
     });
 }
 
