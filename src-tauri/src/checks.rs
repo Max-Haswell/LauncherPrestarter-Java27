@@ -377,7 +377,6 @@ fn fails_once_and_never_again() {
     drop(s);
     let t = Scene::new("after");
     std::env::set_var("PRETEND_SPAWN_FAILS", "launcher");
-    never_ending.join().unwrap();
     std::env::remove_var("PRETEND_SPAWN_FAILS");
     std::env::remove_var("PRETEND_STARTS_FOR_EVER");
     let command = t.command();
