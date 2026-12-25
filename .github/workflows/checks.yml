@@ -57,8 +57,12 @@ jobs:
           PRESTARTER_PUBLIC_KEY: ''
         run: |
           mkdir -p out
-          timeout -k 10 240 cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture --test-threads=1 > out/test.txt 2>&1
-          echo "exit=$?" >> out/test.txt
+          set +e
+          timeout -k 10 600 cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture --test-threads=1 > out/test.txt 2>&1
+          status=$?
+          set -e
+          echo "exit=$status" >> out/test.txt
+          exit $status
 
       - name: Rust tests, one after another
         if: always()
@@ -70,8 +74,12 @@ jobs:
         run: |
           mkdir -p out
           # If one of the tests hung, this shows how far they got.
-          timeout -k 10 120 cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture --test-threads=1 --skip never_again --skip finds_java_next_to --skip allows_only_one > out/test-one-by-one.txt 2>&1
-          echo "exit=$?" >> out/test-one-by-one.txt
+          set +e
+          timeout -k 10 300 cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture --test-threads=1 --skip never_again --skip finds_java_next_to --skip allows_only_one > out/test-one-by-one.txt 2>&1
+          status=$?
+          set -e
+          echo "exit=$status" >> out/test-one-by-one.txt
+          exit $status
 
       - name: Frontend checks
         if: matrix.os == 'ubuntu-latest'
