@@ -215,13 +215,6 @@ pub(crate) fn update_and_spawn(
             }
             Err(error) => {
                 if current.is_none() {
-                    // A complete runtime beside `updates` was unpacked by an older Prestarter.
-                    // If the server is unreachable, use it read-only rather than downloading
-                    // again; do not adopt it as an installation owned by this Prestarter.
-                    if let Some(java_home) = system::find_existing_java_in_store(store) {
-                        system::log(store, &format!("Using the existing Java in {}", java_home.display()));
-                        return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
-                    }
                     // An unreachable server is a reason to use the launcher's Java. A different
                     // offered Java is not: it must be installed (or its failure reported) first.
                     system::log(store, &format!("The Java in {} is not the one of the server", system.java_home.display()));
