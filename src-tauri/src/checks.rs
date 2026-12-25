@@ -681,7 +681,7 @@ fn failed_java_is_forgotten_and_the_launcher_still_starts() {
     let s = Scene::new("fallback-nostart");
     // The Java of the launcher is another one, and the server offers a third: that one is installed,
     // cannot start the launcher, and the game starts with the Java of the launcher.
-    let system_home = s.system_java("27.0.0.1");
+    let system_home = s.system_home("27.0.0.1");
     s.offer("27.0.1.1", false);
     // Java of ours cannot start the launcher; the Java of the launcher can.
     s.the_java_of_the_launcher_cannot_start(&system_home);
