@@ -24,8 +24,6 @@ jobs:
       contents: read
       issues: write
     env:
-      PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27
-      PRESTARTER_PUBLIC_KEY: ''
       CARGO_TERM_COLOR: never
       RUSTFLAGS: --cap-lints=allow
     steps:
@@ -53,6 +51,10 @@ jobs:
 
       - name: Rust tests
         shell: bash
+        env:
+          PRESTARTER_JAVA_URL: http://127.0.0.1:1/java27
+          PRESTARTER_ALLOW_HTTP: '1'
+          PRESTARTER_PUBLIC_KEY: ''
         run: |
           mkdir -p out
           cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --nocapture > out/test.txt 2>&1
@@ -74,6 +76,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
+          TAG: ${{ github.run_attempt }}-${{ github.job }}
         run: |
           files=$(ls out/*.txt 2>/dev/null || true)
           body=$(mktemp)
@@ -86,4 +89,4 @@ jobs:
               echo '```'
             done
           } > "$body"
-          gh issue create -R "$GITHUB_REPOSITORY" -t "check $TARGET ${{ github.run_id }}" -F "$body" || true
+          gh issue create -R "$GITHUB_REPOSITORY" -t "check $TARGET ${{ github.run_id }}-$TAG" -F "$body" || true
