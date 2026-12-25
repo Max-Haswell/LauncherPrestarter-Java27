@@ -160,7 +160,8 @@ pub fn find_launcher_java(ours: &Path) -> Option<crate::runner::LauncherJava> {
             return find_java_beside(java_home.join("bin"), launcher_dir, ours);
         }
     }
-    let (java_bin, launcher_dir) = folders_of_the_running_java(&running_javaw()?)
+    let (java_bin, launcher_dir) = running_javaw()
+        .and_then(|javaw| folders_of_the_running_java(&javaw))
         .or_else(|| launcher_beside_store(ours))?;
     find_java_beside(java_bin, launcher_dir, ours)
 }
@@ -208,9 +209,27 @@ fn running_javaw() -> Option<std::path::PathBuf> {
 }
 
 /// `…\updates\jre-27…\bin\javaw.exe` → its `bin` folder and the folder of the launcher.
+/// A standalone Prestarter EXE is not a running Java: only accept the complete Java layout
+/// instead of deriving a fictitious Java home from an arbitrary executable path.
 fn folders_of_the_running_java(javaw: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if !javaw.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("javaw.exe")) {
+        return None;
+    }
     let java_bin = javaw.parent()?;
-    let launcher_dir = java_bin.parent()?.parent()?.parent()?;
+    if !java_bin.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("bin")) {
+        return None;
+    }
+    let java_home = java_bin.parent()?;
+    if !java_home.file_name().is_some_and(|name| {
+        name.to_string_lossy().to_ascii_lowercase().starts_with("jre-27")
+    }) {
+        return None;
+    }
+    let updates = java_home.parent()?;
+    if !updates.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("updates")) {
+        return None;
+    }
+    let launcher_dir = updates.parent()?;
     Some((java_bin.to_path_buf(), launcher_dir.to_path_buf()))
 }
 
@@ -379,7 +398,6 @@ pub fn message_box(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
     use std::path::PathBuf;
 
     #[test]
@@ -433,6 +451,25 @@ mod tests {
             .collect();
         assert_eq!(java27_in(&names), Some(OsString::from("jre-27.0.1.1-winX64")));
         assert_eq!(java27_in(&[]), None);
+    }
+
+    #[test]
+    fn ignores_standalone_exe_when_finding_running_java() {
+        // A Prestarter started from the desktop is not a running javaw.exe. Treating its
+        // path as Java used to produce a fictitious ...\\bin\\javaw.exe below the user folder.
+        let standalone = PathBuf::from("home")
+            .join("Max_Haswell")
+            .join("Desktop")
+            .join("Haswell.Test.exe");
+        assert_eq!(folders_of_the_running_java(&standalone), None);
+
+        let javaw = PathBuf::from("Games")
+            .join("Haswell.Test")
+            .join("updates")
+            .join("jre-27.0.1.1-winX64")
+            .join("bin")
+            .join("javaw.exe");
+        assert!(folders_of_the_running_java(&javaw).is_some());
     }
 
     /// The Windows system folder stands in for `C:\Games\Haswell.Test`.
