@@ -28,11 +28,7 @@ pub struct LauncherJava {
 }
 
 pub fn java_executable_file(java_dir: &Path) -> PathBuf {
-    if cfg!(windows) {
-        java_dir.join("bin/javaw.exe")
-    } else {
-        java_dir.join("bin/java")
-    }
+    java_dir.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" })
 }
 
 /// LaunchServer appends the launcher JAR to the prestarter. The file from a release has none.
@@ -235,7 +231,12 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
 
 /// The `bin` folder of a Java this prestarter installed in `updates`, e.g. `jre-27.0.1.1-winX64`.
 fn own_java_name(name: &str) -> bool {
-    name.strip_prefix("jre-27").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    name.strip_prefix("jre-27").is_some_and(|rest| {
+        rest.starts_with(|c: char| matches!(c, '.' | '+' | '-'))
+            && !name.ends_with(".json")
+            && !name.ends_with(".part")
+            && !name.ends_with(".zip")
+    })
 }
 
 /// The Java of this prestarter in `updates` that is still there, if any.
@@ -476,6 +477,6 @@ mod tests {
             .map(OsString::from)
             .collect();
         let old = old_java_copies(&names, &numbered("jre-own-", 12), |pid| pid == 11);
-        assert_eq!(old, vec![OsString::from(numbered("jre-own-", 10))]);
+        assert_eq!(old, vec![OsString::from(numbered("jre-own-", 10)), OsString::from(numbered("jre-own-", 13))]);
     }
 }

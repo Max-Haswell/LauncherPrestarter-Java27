@@ -191,11 +191,13 @@ pub(crate) fn update_and_spawn(
     trace("manifest of the launcher asked");
     let mut urls = java_urls();
     if let (None, Some(system)) = (&current, &system) {
-        // Asking the server must not delay this start for long.
+        // Asking the server must not delay this start for long. An unreachable server is a
+        // reason to use the launcher's Java; a different offered Java is not: it must still
+        // be installed (or its failure must be reported) before falling back.
         let offer = fetch_manifest(&urls, &platform(), Duration::from_secs(2), PUBLIC_KEY);
-        if !offer.is_ok_and(|(manifest, _)| system::same_java(&system.java_home, &manifest)) {
+        if offer.is_err() {
             system::log(store, &format!("The Java in {} is not the one of the server", system.java_home.display()));
-            return launch_with_system_java(store, system, false, started, min_time, report);
+            return launch_with_system_java(store, system, ours_failed, started, min_time, report);
         }
     }
 

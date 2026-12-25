@@ -196,6 +196,8 @@ fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'sta
             std::env::remove_var("PRETEND_STARTS_FOR_EVER");
         }
         forget_server();
+        // `forget_server` clears the old scene, then the no-scene test chooses its own mode.
+        REAL_SERVER.store(real_server, std::sync::atomic::Ordering::SeqCst);
     }
     // The lock is only for changing the pretend state, not for the whole test. Holding it here
     // would deadlock `in_no_scene`, which takes the same lock while checking the state.
@@ -208,7 +210,8 @@ fn pretend_no_launcher_in_scene(real_server: bool) -> std::sync::MutexGuard<'sta
 pub fn pretend_offer(manifest: crate::download::Manifest, archive: Vec<u8>) {
     let manifest = (manifest.version, manifest.filename, manifest.size, manifest.sha256, archive);
     *read(&tested::OFFER) = Some(manifest);
-    REAL_SERVER.store(true, std::sync::atomic::Ordering::SeqCst);
+    // An offered scene answer is pretend data, never a request to the real HTTP server.
+    REAL_SERVER.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The pretend server cannot be reached.
@@ -372,10 +375,11 @@ fn leak_scrambled(url: &str) -> &'static str {
 /// Folders with `<platform>.json` manifests and Java archives, the main server first (set at build time).
 pub fn java_urls() -> Vec<&'static str> {
     #[cfg(test)]
+    // A scene uses its in-memory answer, but still needs its pretend address in diagnostics.
+    // The download tests pass their local HTTP addresses directly and do not use this list.
     return read(&tested::URLS)
         .iter()
-        .filter(|_| pretend_real_server())
-        .map(|url| leak_scrambled(url))
+        .map(|url| &*Box::leak(url.to_string().into_boxed_str()))
         .collect();
     #[allow(unreachable_code)]
     env!("PRESTARTER_JAVA_URL").split_whitespace().collect()
