@@ -325,6 +325,10 @@ mod tests {
 
     #[test]
     fn allows_only_one_instance() {
+        // The second instance may start the launcher for a moment while this one is ended:
+        // in this test that start must never be a real one.
+        let _no_launcher = crate::config::pretend_no_launcher();
+        std::env::set_var("PRETEND_SPAWN_FAILS", "1");
         let store = std::env::temp_dir().join(format!("prestarter-test-lock-{}", std::process::id()));
         let first = lock_instance(&store);
         assert!(matches!(first, Some(Some(_))));

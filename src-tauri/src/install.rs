@@ -46,6 +46,11 @@ fn find_java_home(dir: &Path) -> Option<PathBuf> {
 
 /// The last successfully installed Java, if it is still usable.
 pub fn installed(store: &Path) -> Option<Installed> {
+    // The checks see their scenes and nothing else on this computer.
+    #[cfg(test)]
+    if !crate::config::in_pretend_or_alone() {
+        return None;
+    }
     let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
     let manifest: Manifest = serde_json::from_str(&json).ok()?;
     manifest.validate().ok()?;

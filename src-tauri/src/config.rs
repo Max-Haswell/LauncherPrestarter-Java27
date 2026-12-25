@@ -45,10 +45,33 @@ pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()
 }
 
 /// The thread that plays the scene: only it sees the pretend folders. A start in another
-/// thread ends where it would have to go on, so that it can never wait for ever in a test.
+/// thread ends where it would have to go on, so that it can never wait for ever in a test,
+/// and can never start anything for real.
 #[cfg(test)]
 pub fn same_thread() -> bool {
     *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
+}
+
+/// A test without a scene works on folders of its own and must not start anything that
+/// would look like a launcher to another test: the start simply does not happen.
+#[cfg(test)]
+pub fn pretend_no_launcher() -> std::sync::MutexGuard<'static, ()> {
+    let scene = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *tested::THREAD.lock().unwrap() = Some(std::thread::current().id());
+    *tested::STORE.lock().unwrap() = None;
+    *tested::SYSTEM.lock().unwrap() = None;
+    *tested::URLS.lock().unwrap() = Vec::new();
+    SCENE.swap(false, std::sync::atomic::Ordering::SeqCst);
+    std::env::remove_var("PRETEND_SPAWN_FAILS");
+    std::env::remove_var("PRETEND_STARTS_FOR_EVER");
+    scene
+}
+
+/// Whether the test in this thread uses the pretend server. The tests of the download itself
+/// do not: they talk to a real server on this computer.
+#[cfg(test)]
+pub fn pretend_server() -> bool {
+    in_pretend_or_alone() && std::env::var_os("PRETEND_REAL_SERVER").is_none()
 }
 
 /// Another launcher installed on this computer, in the same scene.

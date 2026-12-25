@@ -151,6 +151,10 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
 /// The checks do not start a launcher: the command it would be started with is the log.
 #[cfg(test)]
 fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path) -> Result<Child> {
+    // A start of another test, or in the background: nothing is started and nothing is written.
+    if !crate::config::in_pretend() {
+        return Err(anyhow::anyhow!("Access is denied. (os error 5)"));
+    }
     let refused = match env::var("PRETEND_SPAWN_FAILS").as_deref() {
         Ok("1") => true,
         Ok("launcher") => crate::config::in_pretend() && launcher_file.file_name().is_some_and(|name| name == "HaswellTest.exe"),
@@ -207,7 +211,7 @@ pub fn old_java_copies(names: &[OsString], own: &str, running: impl Fn(u32) -> b
 /// Java folders of launcher starts that are over.
 pub fn remove_java_copies(store: &Path) {
     #[cfg(test)]
-    if !crate::config::same_thread() {
+    if !crate::config::in_pretend_or_alone() {
         return;
     }
     let own = format!("jre-own-{}", std::process::id());
