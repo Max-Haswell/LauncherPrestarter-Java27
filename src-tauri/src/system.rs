@@ -192,6 +192,38 @@ pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
     executable.is_file().then_some(home)
 }
 
+/// Java 27 that is already unpacked directly in the game store, including a complete runtime
+/// left by an older Prestarter as `jre-own-<pid>`. Unlike `updates`, this location is not treated
+/// by the Launcher as a server-managed Java update.
+pub fn find_existing_java_in_store(dir: &Path) -> Option<std::path::PathBuf> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let name = entry.ok()?.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        let versioned = lower.starts_with("jre-27")
+            && !lower.ends_with(".json")
+            && !lower.ends_with(".part")
+            && !lower.ends_with(".zip");
+        let legacy = lower.strip_prefix("jre-own-").is_some_and(|pid| pid.parse::<u32>().is_ok());
+        if versioned || legacy {
+            names.push(name);
+        }
+    }
+    names.sort();
+    for name in names.into_iter().rev() {
+        let home = dir.join(name);
+        let executable = crate::runner::java_executable_file(&home);
+        let java27 = fs::read_to_string(home.join("release"))
+            .ok()
+            .and_then(|release| java_release_version(&release))
+            .is_some_and(|version| version.split(['.', '+', '-', '_']).next() == Some("27"));
+        if executable.is_file() && java27 {
+            return Some(home);
+        }
+    }
+    None
+}
+
 /// Java that is already present, without requiring a Prestarter installation manifest.
 /// The working store comes first. A standalone EXE may also have its own Java beside it;
 /// that is considered system Java and is ignored when `use_system` is false.
@@ -202,13 +234,16 @@ pub fn find_existing_java(store: &Path, use_system: bool) -> Option<std::path::P
 }
 
 fn find_existing_java_at(store: &Path, executable: Option<&Path>, use_system: bool) -> Option<std::path::PathBuf> {
-    if let Some(java_home) = find_java_in(store) {
+    // Prefer a complete runtime beside `updates`: the Launcher will not try to update it as a
+    // server directory. Then retain the existing read-only fallback for older installations.
+    if let Some(java_home) = find_existing_java_in_store(store).or_else(|| find_java_in(store)) {
         return Some(java_home);
     }
     if !use_system {
         return None;
     }
-    find_java_in(executable?.parent()?)
+    let executable = executable?.parent()?;
+    find_existing_java_in_store(executable).or_else(|| find_java_in(executable))
 }
 
 /// Newest `jre-27*` folder name.
@@ -364,13 +399,16 @@ pub fn java_release_version(release: &str) -> Option<String> {
     })
 }
 
-/// Whether this Java is the one the server offers.
+/// Whether this Java is the one the server offers. `JAVA_VERSION` usually omits the build
+/// suffix (`27.0.1.1`), while a release manifest can contain it (`27.0.1.1+5`).
 pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool {
     let Ok(file) = File::open(java_home.join("release")) else {
         return false;
     };
     let lines: Vec<String> = BufReader::new(file).lines().map_while(|line| line.ok()).collect();
-    java_release_version(&lines.join("\n")).is_some_and(|version| version == offered.version)
+    let base = |version: &str| version.split(['+', '_']).next().unwrap_or(version);
+    java_release_version(&lines.join("\n"))
+        .is_some_and(|version| version == offered.version || base(&version) == base(&offered.version))
 }
 
 /// Append a line with the time and version to `logs/prestarter.log`.

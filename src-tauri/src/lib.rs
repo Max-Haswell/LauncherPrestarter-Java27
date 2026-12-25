@@ -196,6 +196,15 @@ pub(crate) fn update_and_spawn(
         return launch_with_system_java(store, system, true, started, min_time, report);
     }
 
+    // A complete runtime left by an older Prestarter is already unpacked. Use it read-only
+    // instead of downloading the same Java again merely because there is no current manifest.
+    if current.is_none() && !reinstall {
+        if let Some(java_home) = system::find_existing_java_in_store(store) {
+            system::log(store, &format!("Using the existing Java in {}", java_home.display()));
+            return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
+        }
+    }
+
     trace("manifest of the launcher asked");
     let mut urls = java_urls();
     // With Java already installed a slow server must not delay the start for long.
@@ -230,6 +239,20 @@ pub(crate) fn update_and_spawn(
         Some(result) => result,
         None => fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY),
     };
+
+    // If the server offers the Java that is already in `updates`, reuse that folder too. This
+    // is a read-only fallback: do not invent an ownership manifest for somebody else's Java.
+    if current.is_none() && !reinstall {
+        if let Ok((manifest, _)) = &fetched {
+            if let Some(java_home) = system::find_existing_java(store, false) {
+                if system::same_java(&java_home, manifest) {
+                    system::log(store, &format!("Using the existing Java in {}", java_home.display()));
+                    return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
+                }
+            }
+        }
+    }
+
     let update = fetched.and_then(|(manifest, server)| {
         // Download from the server that answered first.
         urls.rotate_left(server);

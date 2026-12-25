@@ -76,6 +76,7 @@ pub fn check_launcher_attached() -> Result<()> {
 pub const ARG_OUR_JAVA_FAILED: &str = "-Dprestarter.ownJavaFailed=true";
 
 /// `DirBridge` appends the project name to this parent directory.
+/// Windows stores end in that project name; other platforms use a different store layout.
 #[cfg(any(windows, test))]
 fn custom_dir_argument(store: &Path) -> Option<OsString> {
     let parent = store.parent().filter(|path| !path.as_os_str().is_empty())?;
@@ -200,20 +201,53 @@ fn spawn_launcher_impl(
     return Ok(None);
 }
 
+/// Properties needed by both the first Launcher JVM and the JVM that it starts afterwards.
+/// The second JVM does not inherit ordinary command-line `-D` arguments, so the same values
+/// are also passed through `JAVA_TOOL_OPTIONS`, which child Java processes inherit.
+fn launcher_properties(store: &Path, ours_failed: bool) -> Vec<OsString> {
+    let mut properties = vec![OsString::from("-Dlauncher.noJavaCheck=true")];
+    #[cfg(any(windows, test))]
+    if let Some(custom_dir) = custom_dir_argument(store) {
+        properties.push(OsString::from("-Dlauncher.usecustomdir=true"));
+        properties.push(custom_dir);
+    }
+    #[cfg(not(any(windows, test)))]
+    let _ = store;
+    if ours_failed {
+        properties.push(OsString::from(ARG_OUR_JAVA_FAILED));
+    }
+    properties
+}
+
+/// Quote one option for the Java launcher's environment-variable parser. In particular, a
+/// fallback store such as `C:\\Games My Games\\Haswell.Test` must remain one argument.
+fn java_tool_options(properties: &[OsString]) -> OsString {
+    let mut options = env::var_os("JAVA_TOOL_OPTIONS").unwrap_or_default();
+    for property in properties {
+        if !options.is_empty() {
+            options.push(" ");
+        }
+        let text = property.to_string_lossy();
+        if text.chars().any(char::is_whitespace) {
+            let quote = if text.contains('"') { '\'' } else { '"' };
+            options.push(quote.to_string());
+            options.push(text.as_ref());
+            options.push(quote.to_string());
+        } else {
+            options.push(text.as_ref());
+        }
+    }
+    options
+}
+
 #[cfg(not(test))]
 fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path, ours_failed: bool) -> Result<Child> {
     let mut command = Command::new(java_exe);
-    command.arg("-Dlauncher.noJavaCheck=true");
-    #[cfg(windows)]
-    if let Some(custom_dir) = custom_dir_argument(store_of_log(log)) {
-        // Keep the launcher in the same writable store as the prestarter, including a fallback store.
-        // The log is in `store/logs`, so its parent is not the store itself.
-        command.arg("-Dlauncher.usecustomdir=true");
-        command.arg(custom_dir);
-    }
-    if ours_failed {
-        command.arg(ARG_OUR_JAVA_FAILED);
-    }
+    let properties = launcher_properties(store_of_log(log), ours_failed);
+    command.args(&properties);
+    // ClientLauncherWrapper starts another JVM. Ordinary -D arguments do not survive that
+    // transition; JAVA_TOOL_OPTIONS does, including the custom store used by the prestarter.
+    command.env("JAVA_TOOL_OPTIONS", java_tool_options(&properties));
     command.arg("-jar").arg(launcher_file).args(args);
     // A log that cannot be written must not stop the launch. Append if rotation could not
     // move an old file: truncating it then would lose the only remaining copy of its output.
@@ -241,10 +275,12 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
     if refused {
         return Err(anyhow::anyhow!("Access is denied"));
     }
-    let failed = if ours_failed { format!("{ARG_OUR_JAVA_FAILED} ") } else { String::new() };
+    let properties = launcher_properties(store_of_log(log), ours_failed);
+    let properties = properties.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
     let line = format!(
-        "{} -Dlauncher.noJavaCheck=true {failed}-jar {} {}",
+        "{} {} -jar {} {}",
         java_exe.display(),
+        properties,
         launcher_file.display(),
         args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     );
@@ -509,8 +545,14 @@ fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
     fs::copy(&current_exe, &copy).ok().map(|_| copy)
 }
 
-/// Remove legacy temporary Java copies only when no running Java executable belongs to them.
-/// Both the game store and `updates` are scanned for copies made by older versions.
+/// A complete runtime is still usable Java, even when its old name was `jre-own-*`.
+/// Do not mistake it for a disposable temporary copy and delete the only installed runtime.
+fn complete_java_copy(path: &Path) -> bool {
+    java_executable_file(path).is_file() && path.join("release").is_file()
+}
+
+/// Remove incomplete legacy temporary Java copies only when no running Java executable belongs
+/// to them. Both the game store and `updates` are scanned for copies made by older versions.
 fn remove_java_copies_in(store: &Path, in_use: impl Fn(&Path) -> bool) {
     for directory in [store.to_path_buf(), store.join("updates")] {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -523,7 +565,7 @@ fn remove_java_copies_in(store: &Path, in_use: impl Fn(&Path) -> bool) {
             {
                 continue;
             }
-            if !in_use(&path) {
+            if !in_use(&path) && !complete_java_copy(&path) {
                 let _ = fs::remove_dir_all(path);
             }
         }
@@ -800,6 +842,28 @@ mod tests {
         assert_eq!(copy, store.join("jre-own-19560"));
         assert!(!copy.starts_with(store.join("updates")));
         assert_eq!(own_java_copy_pid(&copy), Some(19_560));
+    }
+
+    #[test]
+    fn java_options_keep_a_store_with_spaces_in_one_argument() {
+        let store = Path::new("parent with spaces").join("Haswell.Test");
+        let options = java_tool_options(&launcher_properties(&store, false)).to_string_lossy().into_owned();
+        assert!(options.ends_with("\"-Dlauncher.customdir=parent with spaces\""), "{options}");
+    }
+
+    #[test]
+    fn cleanup_preserves_a_complete_legacy_java_copy() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-keep-java-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let copy = root.join("jre-own-11236");
+        let executable = java_executable_file(&copy);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        fs::write(copy.join("release"), "JAVA_VERSION=\"27.0.1.1\"\n").unwrap();
+
+        remove_java_copies_in(&root, |_| false);
+        assert!(executable.is_file(), "a usable runtime is not a disposable copy");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

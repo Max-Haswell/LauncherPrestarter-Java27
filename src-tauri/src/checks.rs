@@ -396,7 +396,7 @@ fn installs_java_from_the_server_and_starts_it() {
     s.offer("27.0.1.1", false);
     s.start(false, false, false).unwrap();
     assert!(s.our_folder("27.0.1.1").join("bin").is_dir());
-    assert!(s.command().contains("jre-27.0.1.1-") && s.command().contains("-Dlauncher.noJavaCheck=true -jar"), "{}", s.command());
+    assert!(s.command().contains("jre-27.0.1.1-") && s.command().contains("-Dlauncher.noJavaCheck=true") && s.command().contains("-jar"), "{}", s.command());
     assert!(!s.command().contains("prestarter-own-"), "no copy without an installed launcher: {}", s.command());
     assert!(s.system.join("updates").join(format!("jre-27.0.0.1-{}/bin", config::java_dir_suffix())).is_dir(), "the Java of the launcher is not touched");
 }
@@ -686,6 +686,35 @@ fn standalone_uses_existing_java_when_the_server_is_unreachable() {
     assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
     assert!(home.join("bin").is_dir(), "the existing Java is not removed");
     assert!(!s.store.join("prestarter-java27.json").exists(), "no installation manifest is invented");
+}
+
+#[test]
+fn uses_a_complete_legacy_java_copy_without_downloading_again() {
+    let s = Scene::new("existing-legacy");
+    let home = s.store.join("jre-own-11236");
+    make_java(&home, "27.0.1.1");
+
+    // There is deliberately no server answer and no Prestarter manifest. The existing runtime
+    // must be enough; a download would be a regression.
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(home.join("bin").is_dir(), "the existing Java is not removed");
+    assert!(!s.store.join("prestarter-java27.json").exists(), "no ownership manifest is invented");
+    assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
+}
+
+#[test]
+fn reuses_matching_java_in_updates_even_with_a_build_suffix() {
+    let s = Scene::new("existing-updates");
+    let home = s.stray_java("27.0.1.1");
+    // The release file says 27.0.1.1, while the server tag includes +5. A damaged archive makes
+    // any attempted download visible instead of silently passing the test.
+    s.offer("27.0.1.1+5", true);
+    s.start(false, false, false).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(home.join("bin").is_dir(), "the existing Java is not replaced");
+    assert!(!s.store.join("prestarter-java27.json").exists(), "the stray Java is not adopted");
+    assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
 }
 
 #[test]
