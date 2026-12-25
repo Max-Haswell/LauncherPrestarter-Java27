@@ -93,11 +93,12 @@ impl Scene {
         config::may_touch(&self.store)
     }
 
-    /// Java of the launcher installed on this computer, in this scene.
-    fn system_java(&self, version: &str) -> PathBuf {
+    /// Java of the launcher installed on this computer, in this scene. The Java program of it.
+    fn system_java(&self, version: &str) -> String {
         let home = self.system_home(version);
-        pretend(move || config::pretend_system(&home));
-        home
+        let wanted = home.clone();
+        pretend(move || config::pretend_system(&wanted));
+        java_program(&home)
     }
 
     /// The folder of Java of the launcher on this computer, made or not.
@@ -176,12 +177,12 @@ impl Scene {
 
     /// How often the pretend server was asked, in this scene.
     fn requests(&self) -> u32 {
-        play(config::pretend_requests).wait().unwrap()
+        play(config::pretend_requests).recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
     fn start(&self, reinstall: bool, fresh: bool, use_system: bool) -> Result<(), String> {
         eprintln!("start: preparing");
-        let result = play(move || prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {})).wait();
+        let result = until_done(play(move || prepare_and_launch(reinstall, fresh, use_system, Duration::ZERO, &|_| {})));
         eprintln!("start: done");
         result
     }
@@ -252,6 +253,18 @@ impl Start {
                 eprintln!("start: WAITS FOR EVER");
                 Err("The start never ended".to_string())
             }
+        }
+    }
+}
+
+/// The answer of a start in the thread of its scene. It must come in a few seconds: a start that
+/// waits for ever fails its test with a plain sentence instead of stopping all the tests after it.
+fn until_done(started: std::sync::mpsc::Receiver<anyhow::Result<()>>) -> Result<(), String> {
+    match started.recv_timeout(Duration::from_secs(25)) {
+        Ok(result) => result.map_err(|e| format!("{e:#}")),
+        Err(_) => {
+            eprintln!("start: WAITS FOR EVER");
+            Err("The start never ended".to_string())
         }
     }
 }
@@ -360,7 +373,7 @@ impl Drop for Scene {
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_file(std::env::current_exe().unwrap().parent().unwrap().join("HaswellTest.exe"));
         // The next scene may begin.
-        self.holder.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(self.holder.guard.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
 }
 
@@ -546,7 +559,7 @@ fn a_failed_java_is_never_used_again_and_the_java_of_the_launcher_is_the_way_out
     // The Java of ours did not start the launcher the last time. The same Java lies in the folder of
     // the game and in the launcher: the launcher's Java starts the launcher, and nothing is downloaded.
     s.start(false, false, true).unwrap();
-    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
+    assert!(s.command().starts_with(&system_home), "{}", s.command());
     assert!(s.command().contains("-Dprestarter.ownJavaFailed=true"), "{}", s.command());
     assert!(ours.join("bin").is_dir());
     assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
@@ -575,13 +588,13 @@ fn java_in_the_folder_without_our_manifest_is_left_alone() {
     // replaced nor removed, and the launcher starts with the Java of the launcher.
     s.start(false, false, true).unwrap();
     assert!(stray.join("bin").is_dir(), "nobody deletes it by hand, and nothing here deletes it either");
-    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
+    assert!(s.command().starts_with(&system_home), "{}", s.command());
 
     // The player asked for the Java of the installed launcher: the launcher starts with it at once.
     let _ = fs::remove_file(&s.log);
     let wanted = system_home.clone();
-    play(move || crate::launch_only_installed_java(Duration::ZERO, &|_| {}).map_err(|e| format!("{e:#}"))).wait().unwrap();
-    assert!(s.command().starts_with(&s.program(&wanted)), "{}", s.command());
+    until_done(play(move || crate::launch_only_installed_java(Duration::ZERO, &|_| {}))).unwrap();
+    assert!(s.command().starts_with(&wanted), "{}", s.command());
 }
 
 #[test]
@@ -600,7 +613,7 @@ fn starts_with_the_java_of_the_launcher_if_java_cannot_be_installed() {
     s.offer_breaking_off("27.0.1.1");
     s.start(false, false, true).unwrap();
     assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
-    assert!(s.command().starts_with(&s.program(&system_home)), "{}", s.command());
+    assert!(s.command().starts_with(&system_home), "{}", s.command());
 }
 
 #[cfg(windows)]
