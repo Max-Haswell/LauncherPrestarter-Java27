@@ -50,9 +50,6 @@ pub fn pretend(store: &Path, system: &Path) -> std::sync::MutexGuard<'static, ()
 pub fn same_thread() -> bool {
     *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
 }
-
-/// The thread that plays the scene: only it sees the pretend folders. A start in another
-/// thread ends where it would have to go on, so that it can never wait for ever in a test.
 #[cfg(test)]
 pub fn same_thread() -> bool {
     *tested::THREAD.lock().unwrap() == Some(std::thread::current().id())
