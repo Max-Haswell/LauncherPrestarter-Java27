@@ -83,17 +83,17 @@ fn spawn_launcher_inner(java_dir: &Path, system: Option<&LauncherJava>, log: &Pa
     }
 
     let started = start_launcher(&java_exe, &launcher_file, &args, log);
+    let started = started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
+    if started.is_err() {
+        // The launcher needs neither a Java nor a launcher file it could not be started with.
+        if let Some(folder) = &folder {
+            let _ = fs::remove_dir_all(folder);
+        }
+        if let Some(copy) = &copy {
+            let _ = fs::remove_file(copy);
+        }
+    }
     started
-        .map_err(|e| e.context(format!("Cannot start {}", java_exe.display())))
-        .inspect_err(|_| {
-            // The launcher needs neither a Java nor a launcher file it could not be started with.
-            if let Some(folder) = &folder {
-                let _ = fs::remove_dir_all(folder);
-            }
-            if let Some(copy) = &copy {
-                let _ = fs::remove_file(copy);
-            }
-        })
 }
 
 /// The Java to start the launcher with: its own, the one of the installed launcher, or a copy.
