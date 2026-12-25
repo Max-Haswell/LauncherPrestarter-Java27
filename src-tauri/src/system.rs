@@ -3,6 +3,8 @@ use anyhow::{bail, Result};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions, TryLockError},
+    io::BufRead,
+    io::BufReader,
     io::Write,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -108,6 +110,23 @@ pub fn find_launcher_java(ours: &Path) -> Option<crate::runner::LauncherJava> {
     (!java_home.starts_with(&ours)).then_some(crate::runner::LauncherJava { java_home, launcher_dir })
 }
 
+/// `JAVA_VERSION="27.0.1.1"` → `Some("27.0.1.1")` in the `release` file of a Java.
+fn java_release_version(release: &str) -> Option<String> {
+    release.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("JAVA_VERSION=")?.trim().trim_matches('"');
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// Whether this Java is the one the server offers.
+pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool {
+    let Ok(file) = File::open(java_home.join("release")) else {
+        return false;
+    };
+    let lines: Vec<String> = BufReader::new(file).lines().map_while(|line| line.ok()).collect();
+    java_release_version(&lines.join("\n")).is_some_and(|version| version == offered.version)
+}
+
 /// Folder of the running `javaw.exe`: an installed launcher keeps its `updates` there.
 fn system_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
@@ -208,6 +227,13 @@ mod tests {
         drop(first);
         assert!(lock_instance(&store).is_some());
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn reads_java_version_from_release_file() {
+        let release = "IMPLEMENTOR=\"BellSoft\"\nJAVA_VERSION=\"27.0.1.1\"\nOS_ARCH=\"x86_64\"";
+        assert_eq!(java_release_version(release).as_deref(), Some("27.0.1.1"));
+        assert_eq!(java_release_version("OS_ARCH=\"x86_64\""), None);
     }
 
     #[test]

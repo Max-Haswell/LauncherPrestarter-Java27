@@ -24,7 +24,7 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// The window stays at least this long so that the player can switch the language.
 const MIN_WINDOW_TIME: Duration = Duration::from_secs(3);
 
-/// How many times in a row Java could not be installed: the launcher's own Java is then the way out.
+/// How often this prestarter failed before, in this run: the launcher's own Java is then the way out.
 static FAILURES: AtomicU32 = AtomicU32::new(0);
 /// The message when no Java could start the launcher.
 const NOT_STARTED: &str = "Cannot start the launcher";
@@ -53,9 +53,10 @@ fn start_download(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, us
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 let error = format!("{e:#}");
+                FAILURES.fetch_add(1, Ordering::SeqCst);
                 // A game of this computer with its own Java can still be played.
-                let fallback = !reinstall && !use_system && FAILURES.fetch_add(1, Ordering::SeqCst) >= 1;
-                if fallback && error != NOT_STARTED {
+                let fallback = !reinstall && !use_system && error != NOT_STARTED;
+                if fallback {
                     let report = |step| {
                         if matches!(step, Step::Running) {
                             let _ = app_handle.emit("running", ());
@@ -65,9 +66,6 @@ fn start_download(app_handle: tauri::AppHandle, reinstall: bool, fresh: bool, us
                         Ok(()) => std::process::exit(0),
                         Err(other) => system::log(&store_dir().unwrap_or_default(), &format!("{other:#}")),
                     }
-                }
-                if error == NOT_STARTED {
-                    FAILURES.store(0, Ordering::SeqCst);
                 }
                 BUSY.store(false, Ordering::SeqCst);
                 let _ = app_handle.emit("error", error);
@@ -118,14 +116,17 @@ fn update_and_spawn(
     remove_java_copies(store);
     let current = install::installed(store);
 
-    // The launcher started by its own installed Java needs nothing else. Java installed here
-    // comes first: a newer Java of the server must reach those players too.
+    // The launcher started by its own installed Java needs nothing else, as long as the
+    // server does not offer another Java. Java installed here comes first: a newer Java of the
+    // server must reach those players too.
     let system = system::find_launcher_java(store).filter(|_| use_system && !reinstall);
     if let (None, Some(system)) = (&current, &system) {
-        report(Step::Running);
-        std::thread::sleep(min_time.saturating_sub(started.elapsed()));
-        system::log(store, &format!("Starting with the Java in {}", system.java_home.display()));
-        return spawn_launcher(&system.java_home, Some(system), &store.join(LOG_FILE)).map(|_| ());
+        // Asking the server must not delay this start for long.
+        let offer = fetch_manifest(&java_urls(), &platform(), Duration::from_secs(2), PUBLIC_KEY);
+        if !offer.is_ok_and(|offer| system::same_java(&system.java_home, &offer)) {
+            system::log(store, &format!("The Java in {} is not the one of the server", system.java_home.display()));
+            return launch_with_system_java(store, system, started, min_time, report);
+        }
     }
 
     let mut urls = java_urls();
@@ -165,7 +166,7 @@ fn update_and_spawn(
     let log = store.join(LOG_FILE);
     // Java that cannot even be started is downloaded again next time. The Java of an installed
     // launcher is tried if the installed one fails, but not again if that failed already.
-    let last_system = current.is_some() && FAILURES.load(Ordering::SeqCst) >= 1;
+    let last_system = current.is_some() && FAILURES.load(Ordering::SeqCst) > 0;
     let system = system::find_launcher_java(store).filter(|_| use_system && !reinstall && !last_system);
     match spawn_launcher(&java.java_home, system.as_ref(), &log) {
         Ok(_) => Ok(()),
@@ -180,6 +181,22 @@ fn update_and_spawn(
             Err(e.context(NOT_STARTED))
         }
     }
+}
+
+/// Start the launcher with its own installed Java.
+fn launch_with_system_java(
+    store: &Path,
+    system: &runner::LauncherJava,
+    started: Instant,
+    min_time: Duration,
+    report: &dyn Fn(Step),
+) -> Result<()> {
+    report(Step::Running);
+    std::thread::sleep(min_time.saturating_sub(started.elapsed()));
+    system::log(store, &format!("Starting with the Java in {}", system.java_home.display()));
+    spawn_launcher(&system.java_home, Some(system), &store.join(LOG_FILE))
+        .map(|_| ())
+        .map_err(|e| e.context(NOT_STARTED))
 }
 
 /// Limit the number of UI events, but always deliver the final one.
