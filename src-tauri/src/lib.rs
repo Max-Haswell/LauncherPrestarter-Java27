@@ -253,7 +253,7 @@ const FAILED_FILE: &str = "prestarter-own-java-failed";
 
 fn failed_before(store: &Path) -> bool {
     #[cfg(test)]
-    if !config.may_touch(store) {
+    if !config::may_touch(store) {
         return false;
     }
     std::fs::read_to_string(store.join(FAILED_FILE)).is_ok_and(|sha256| !sha256.trim().is_empty())
@@ -261,7 +261,7 @@ fn failed_before(store: &Path) -> bool {
 
 fn remember_failure(store: &Path, java: &install::Installed) {
     #[cfg(test)]
-    if !config.may_touch(store) {
+    if !config::may_touch(store) {
         return;
     }
     // The manifest too, so that the launcher can finish installing a Java that could not be started.
@@ -379,7 +379,7 @@ const LANGUAGE_FILE: &str = "language.txt";
 fn get_language() -> Option<String> {
     let store = store_dir().ok()?;
     #[cfg(test)]
-    if !config.may_touch(store) {
+    if !config::may_touch(store) {
         return None;
     }
     let text = std::fs::read_to_string(store.join(LANGUAGE_FILE)).ok()?;
@@ -391,7 +391,7 @@ fn get_language() -> Option<String> {
 fn set_language(language: String) -> Result<(), String> {
     let store = store_dir().map_err(|e| e.to_string())?;
     #[cfg(test)]
-    if !config.may_touch(store) {
+    if !config::may_touch(store) {
         return Ok(());
     }
     std::fs::create_dir_all(&store)
@@ -404,7 +404,7 @@ fn set_language(language: String) -> Result<(), String> {
 fn open_logs(app_handle: tauri::AppHandle) -> Result<(), String> {
     let store = store_dir().map_err(|e| e.to_string())?;
     #[cfg(test)]
-    if !config.may_touch(store) {
+    if !config::may_touch(store) {
         return Ok(());
     }
     app_handle

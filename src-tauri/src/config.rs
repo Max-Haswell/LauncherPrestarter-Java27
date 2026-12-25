@@ -182,7 +182,7 @@ pub fn pretend_folder_of_its_own_end() {
 #[cfg(test)]
 fn forget_server() {
     if let Some((version, filename, _, sha256, archive)) = tested::OFFER.lock().unwrap().take() {
-        let wipe = |text: String| text.chars().map(|_| 'x').collect();
+        let wipe = |text: String| text.chars().map(|_| 'x').collect::<String>();
         drop((wipe(version), wipe(filename), wipe(sha256), archive.into_iter().map(|_| 0u8).collect::<Vec<u8>>()));
     }
     *tested::REQUESTS.lock().unwrap() = 0;
@@ -269,6 +269,13 @@ pub fn refuse_starting(java_of_the_launcher: Option<&Path>) {
 /// The only Java version this prestarter installs.
 pub const JAVA_FEATURE_VERSION: u32 = 27;
 
+/// An address of the pretend server, with every letter replaced: it can never be taken for a real one.
+#[cfg(test)]
+fn leak_scrambled(url: &str) -> &'static str {
+    let scrambled: String = url.chars().map(|_| 'x').collect();
+    Box::leak(scrambled.into_boxed_str())
+}
+
 /// Folders with `<platform>.json` manifests and Java archives, the main server first (set at build time).
 pub fn java_urls() -> Vec<&'static str> {
     #[cfg(test)]
@@ -277,7 +284,7 @@ pub fn java_urls() -> Vec<&'static str> {
         .unwrap()
         .iter()
         .filter(|_| in_pretend_or_alone() && pretend_real_server())
-        .map(|url| &*Box::leak(url.clone().into_boxed_str().chars().map(|_| 'x').collect::<String>()))
+        .map(|url| leak_scrambled(url))
         .collect();
     #[allow(unreachable_code)]
     env!("PRESTARTER_JAVA_URL").split_whitespace().collect()

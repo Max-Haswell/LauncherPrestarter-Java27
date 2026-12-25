@@ -19,7 +19,7 @@ const MAX_LOG_SIZE: u64 = 100_000;
 /// A lock that cannot be created does not stop the launch.
 pub fn lock_instance(store: &Path) -> Option<Option<File>> {
     #[cfg(test)]
-    if !crate::config.in_pretend_or_alone() || !crate::config::may_touch(store) {
+    if !crate::config::in_pretend_or_alone() || !crate::config::may_touch(store) {
         return Some(None);
     }
     let _ = fs::create_dir_all(store);
@@ -254,7 +254,7 @@ pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool 
 /// Append a line with the time and version to `prestarter.log`.
 pub fn log(store: &Path, message: &str) {
     #[cfg(test)]
-    if !crate::config.may_touch(store) {
+    if !crate::config::may_touch(store) {
         return;
     }
     let too_big = fs::metadata(store.join(PRESTARTER_LOG)).is_ok_and(|m| m.len() > MAX_LOG_SIZE);

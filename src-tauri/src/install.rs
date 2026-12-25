@@ -4,7 +4,8 @@ use crate::{
     runner::java_executable_file,
     system::{check_free_space, free_space},
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use flate2::read::GzDecoder;
 use std::{
     fs::{self, File},
@@ -50,7 +51,7 @@ fn find_java_home(dir: &Path) -> Option<PathBuf> {
 pub fn installed(store: &Path) -> Option<Installed> {
     // The checks see their scenes and nothing else on this computer.
     #[cfg(test)]
-    if !crate::config.may_touch(store) {
+    if !crate::config::may_touch(store) {
         return None;
     }
     let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
@@ -68,7 +69,7 @@ pub fn installed(store: &Path) -> Option<Installed> {
 pub fn remembered(store: &Path) -> Option<Installed> {
     // The checks see their scenes and nothing else on this computer.
     #[cfg(test)]
-    if !crate::config.may_touch(store) {
+    if !crate::config::may_touch(store) {
         return None;
     }
     let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
@@ -128,6 +129,7 @@ fn install_from(
     temp: &Path,
     base_urls: &[&str],
     manifest: &Manifest,
+    allow_pending: bool,
     on_download: &mut Progress,
     on_extract: &mut Progress,
 ) -> Result<Installed> {

@@ -84,7 +84,8 @@ impl Scene {
 
     fn offer(&self, version: &str, damaged: bool) {
         // A damaged archive stands for a damaged download: its manifest has the checksum of another one.
-        let archive = tar_gz(if damaged { "jre/bin/other" } else { &java_path() });
+        let java = java_path();
+        let archive = tar_gz(if damaged { "jre/bin/other" } else { &java });
         let manifest = download::Manifest {
             version: version.into(),
             filename: format!("jre-{version}-windows-amd64.zip"),

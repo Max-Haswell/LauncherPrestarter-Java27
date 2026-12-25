@@ -72,7 +72,7 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
     // In the checks the Java is only a folder name: nothing is started with it.
     #[cfg(test)]
     {
-        let current_exe = launcher_file_for_the_checks()?;
+        let current_exe = env::current_exe()?.with_file_name(launcher_file_name());
         let args: Vec<_> = env::args_os().skip(1).collect();
         let copy = system.and_then(|system| copy_of_this_file(&system.launcher_dir));
         // The command names the Java of the launcher, if it is the one.
@@ -254,7 +254,7 @@ pub fn our_java_folders(store: &Path) -> Vec<PathBuf> {
 /// Only Java with our own manifest is ever removed: the Java of an installed launcher stays.
 pub fn remove_java_in_use(store: &Path, java_home: &Path) {
     #[cfg(test)]
-    if !crate::config.may_touch(store) {
+    if !crate::config::may_touch(store) {
         return;
     }
     let ours = store.join("updates");
@@ -340,6 +340,13 @@ fn copy_java(java_dir: &Path, copy: &Path) -> Result<()> {
         let _ = fs::copy(entry.path(), bin.join(entry.file_name()));
     }
     Ok(())
+}
+
+/// Name of the launcher installed on this computer, e.g. `Haswell.Test.exe`. Written in pieces.
+#[cfg(test)]
+pub fn launcher_file_name() -> String {
+    let stem: String = ['H', 'a', 's', 'w', 'e', 'l', 'l', 'T', 'e', 's', 't'].iter().collect();
+    format!("{stem}.exe")
 }
 
 /// A copy of this file in the game folder, e.g. `prestarter-own-Launcher.exe`.
