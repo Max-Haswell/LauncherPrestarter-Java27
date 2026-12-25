@@ -196,15 +196,6 @@ pub(crate) fn update_and_spawn(
         return launch_with_system_java(store, system, true, started, min_time, report);
     }
 
-    // A complete runtime left by an older Prestarter is already unpacked. Use it read-only
-    // instead of downloading the same Java again merely because there is no current manifest.
-    if current.is_none() && !reinstall {
-        if let Some(java_home) = system::find_existing_java_in_store(store) {
-            system::log(store, &format!("Using the existing Java in {}", java_home.display()));
-            return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
-        }
-    }
-
     trace("manifest of the launcher asked");
     let mut urls = java_urls();
     // With Java already installed a slow server must not delay the start for long.
@@ -224,6 +215,13 @@ pub(crate) fn update_and_spawn(
             }
             Err(error) => {
                 if current.is_none() {
+                    // A complete runtime beside `updates` was unpacked by an older Prestarter.
+                    // If the server is unreachable, use it read-only rather than downloading
+                    // again; do not adopt it as an installation owned by this Prestarter.
+                    if let Some(java_home) = system::find_existing_java_in_store(store) {
+                        system::log(store, &format!("Using the existing Java in {}", java_home.display()));
+                        return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
+                    }
                     // An unreachable server is a reason to use the launcher's Java. A different
                     // offered Java is not: it must be installed (or its failure reported) first.
                     system::log(store, &format!("The Java in {} is not the one of the server", system.java_home.display()));
@@ -240,15 +238,17 @@ pub(crate) fn update_and_spawn(
         None => fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY),
     };
 
-    // If the server offers the Java that is already in `updates`, reuse that folder too. This
-    // is a read-only fallback: do not invent an ownership manifest for somebody else's Java.
+    // If the server offers a Java that is already unpacked, reuse that folder instead of
+    // downloading it again. Check every candidate: an older runtime beside `updates` must not
+    // hide a matching runtime inside `updates`. This is read-only and never invents ownership.
     if current.is_none() && !reinstall {
         if let Ok((manifest, _)) = &fetched {
-            if let Some(java_home) = system::find_existing_java(store, false) {
-                if system::same_java(&java_home, manifest) {
-                    system::log(store, &format!("Using the existing Java in {}", java_home.display()));
-                    return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
-                }
+            let mut existing = system::find_existing_java_in_store(store)
+                .into_iter()
+                .chain(system::find_java_in(store));
+            if let Some(java_home) = existing.find(|java_home| system::same_java(java_home, manifest)) {
+                system::log(store, &format!("Using the existing Java in {}", java_home.display()));
+                return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
             }
         }
     }

@@ -948,7 +948,9 @@ mod tests {
         child.0.kill().unwrap();
         child.0.wait().unwrap();
         remove_java_copies_in(&root, windows_java_copy_in_use);
-        assert!(!active.exists(), "cleanup did not remove the finished runtime");
+        // A complete runtime is retained for reuse after its process stops. Only incomplete
+        // temporary copies are candidates for cleanup.
+        assert!(active.exists(), "a complete runtime must remain available for reuse");
         drop(child);
         fs::remove_dir_all(root).unwrap();
     }

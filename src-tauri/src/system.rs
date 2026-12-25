@@ -406,9 +406,14 @@ pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool 
         return false;
     };
     let lines: Vec<String> = BufReader::new(file).lines().map_while(|line| line.ok()).collect();
-    let base = |version: &str| version.split(['+', '_']).next().unwrap_or(version);
-    java_release_version(&lines.join("\n"))
-        .is_some_and(|version| version == offered.version || base(&version) == base(&offered.version))
+    java_release_version(&lines.join("\n")).is_some_and(|version| {
+        let existing_has_build = version.contains('+') || version.contains('_');
+        let offered_has_build = offered.version.contains('+') || offered.version.contains('_');
+        let existing_base = version.split(['+', '_']).next().unwrap_or(version.as_str());
+        let offered_base = offered.version.split(['+', '_']).next().unwrap_or(offered.version.as_str());
+        version == offered.version
+            || (!existing_has_build && offered_has_build && existing_base == offered_base)
+    })
 }
 
 /// Append a line with the time and version to `logs/prestarter.log`.

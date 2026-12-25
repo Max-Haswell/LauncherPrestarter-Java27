@@ -718,6 +718,21 @@ fn reuses_matching_java_in_updates_even_with_a_build_suffix() {
 }
 
 #[test]
+fn does_not_use_legacy_java_instead_of_a_newer_server_update() {
+    let s = Scene::new("existing-newer-server");
+    let system_home = s.system_java("27.0.1.1");
+    let legacy = s.store.join("jre-own-11236");
+    make_java(&legacy, "27.0.1.1");
+    // The old runtime must not bypass the server's newer offer. The damaged archive makes an
+    // attempted update visible even though the system Java remains available as a fallback.
+    s.offer("27.0.2", true);
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&system_home), "{}", s.command());
+    assert!(s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
+    assert!(legacy.join("bin").is_dir(), "the old runtime is not replaced");
+}
+
+#[test]
 fn java_in_the_folder_without_our_manifest_is_left_alone() {
     let s = Scene::new("stray");
     let stray = s.stray_java("27.0.0.1");
