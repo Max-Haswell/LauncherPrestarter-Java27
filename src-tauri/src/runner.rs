@@ -72,8 +72,7 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
             }
         }
         started?;
-        // The launcher is never started for real here: a process that would end at once.
-        std::thread::spawn(|| Command::new(std::env::current_exe()?).status());
+        // Nothing is started for real in the checks.
         return Ok(None);
     }
     #[cfg(not(test))]
