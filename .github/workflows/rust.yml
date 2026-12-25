@@ -204,6 +204,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'push' && needs.prepare.outputs.sha || inputs.ref }}
+          fetch-depth: 0
+
+      - name: Fetch release history
+        run: git fetch --tags origin
+
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 scripts/release-notes.py \
+            --tag "$RELEASE_TAG" \
+            --target "$(git rev-parse HEAD)" \
+            --java-url "$PRESTARTER_JAVA_URL" > release-notes.md
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -227,5 +240,6 @@ jobs:
           cp all-builds/prestarter-linux-x86_64/Prestarter release/Prestarter-linux-x86_64
           cp scripts/publish-java.py scripts/sign-java.py release/
           (cd release && sha256sum * > SHA256SUMS.txt)
-          gh release create "$TAG" release/* --target "$(git rev-parse HEAD)" --title "Haswell.Test Prestarter $TAG" \
-            --notes "Java 27. Сервер Java: $PRESTARTER_JAVA_URL"
+          gh release create "$TAG" release/* --target "$(git rev-parse HEAD)" \
+            --title "Haswell.Test Prestarter - $TAG" \
+            --notes-file release-notes.md
