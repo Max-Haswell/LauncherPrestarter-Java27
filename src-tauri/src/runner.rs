@@ -46,10 +46,6 @@ pub fn check_launcher_attached() -> Result<()> {
 /// The launcher keeps running the Java it was started with, so on Windows that Java gets a copy
 /// of its `bin` folder: otherwise the Java here could never be replaced.
 pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Option<Child>> {
-    spawn_launcher_inner(java_dir, system, log).map(Some)
-}
-
-fn spawn_launcher_inner(java_dir: &Path, system: Option<&LauncherJava>, log: &Path) -> Result<Child> {
     // In the checks the Java is only a folder name: nothing is started with it.
     #[cfg(test)]
     {
@@ -60,40 +56,43 @@ fn spawn_launcher_inner(java_dir: &Path, system: Option<&LauncherJava>, log: &Pa
         let (java_exe, _) = launcher_java(java_dir, system.filter(|_| copy.is_none()))?;
         let launcher_file = copy.clone().unwrap_or(current_exe);
         let started = start_launcher(&java_exe, &launcher_file, &args, log);
-        started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display()))).inspect_err(|_| {
+        if started.is_err() {
             if let Some(copy) = &copy {
                 let _ = fs::remove_file(copy);
             }
-        })?;
-        unreachable!("in the checks the launcher is never started for real")
+        }
+        started?;
+        return Ok(None);
     }
     #[allow(unreachable_code)]
-    let (java_exe, folder) = launcher_java(java_dir, system)?;
-    let current_exe = env::current_exe()?;
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    {
+        let (java_exe, folder) = launcher_java(java_dir, system)?;
+        let current_exe = env::current_exe()?;
+        let args: Vec<_> = env::args_os().skip(1).collect();
 
-    // This file cannot be updated while the launcher runs from it, so the launcher runs from
-    // a copy, and this file stays free for its update.
-    let copy = system.and_then(|system| copy_of_this_file(&system.launcher_dir));
-    let launcher_file = copy.clone().unwrap_or(current_exe);
+        // This file cannot be updated while the launcher runs from it, so the launcher runs from
+        // a copy, and this file stays free for its update.
+        let copy = system.and_then(|system| copy_of_this_file(&system.launcher_dir));
+        let launcher_file = copy.clone().unwrap_or(current_exe);
 
-    // The log of the previous start may explain a crash: keep it.
-    if fs::metadata(log).is_ok_and(|m| m.len() > 0) {
-        let _ = fs::rename(log, log.with_extension("previous.log"));
-    }
-
-    let started = start_launcher(&java_exe, &launcher_file, &args, log);
-    let started = started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
-    if started.is_err() {
-        // The launcher needs neither a Java nor a launcher file it could not be started with.
-        if let Some(folder) = &folder {
-            let _ = fs::remove_dir_all(folder);
+        // The log of the previous start may explain a crash: keep it.
+        if fs::metadata(log).is_ok_and(|m| m.len() > 0) {
+            let _ = fs::rename(log, log.with_extension("previous.log"));
         }
-        if let Some(copy) = &copy {
-            let _ = fs::remove_file(copy);
+
+        let started = start_launcher(&java_exe, &launcher_file, &args, log);
+        let started = started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
+        if started.is_err() {
+            // The launcher needs neither a Java nor a launcher file it could not be started with.
+            if let Some(folder) = &folder {
+                let _ = fs::remove_dir_all(folder);
+            }
+            if let Some(copy) = &copy {
+                let _ = fs::remove_file(copy);
+            }
         }
+        Ok(Some(started?))
     }
-    started
 }
 
 /// The Java to start the launcher with: its own, the one of the installed launcher, or a copy.
@@ -138,7 +137,7 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
 
 /// The checks do not start a launcher: the command it would be started with is the log.
 #[cfg(test)]
-fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path) -> Result<()> {
+fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsString], log: &Path) -> Result<Child> {
     let refused = match env::var("PRETEND_SPAWN_FAILS").as_deref() {
         Ok("1") => true,
         Ok("launcher") => crate::config::in_pretend() && launcher_file.file_name().is_some_and(|name| name == "HaswellTest.exe"),
@@ -154,7 +153,8 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
         args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     );
     let _ = fs::write(log, line);
-    Ok(())
+    // Never started for real: the prestarter exits right after this in any case.
+    Ok(Command::new(java_exe).spawn()?)
 }
 
 /// Copies the `bin` folder of Java, which is all the launcher runs from.
