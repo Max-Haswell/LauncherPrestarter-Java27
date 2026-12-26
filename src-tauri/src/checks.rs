@@ -678,6 +678,27 @@ fn successful_reinstall_forgets_the_previous_failure() {
 }
 
 #[test]
+fn read_only_success_keeps_the_failure_of_a_different_owned_java() {
+    let s = Scene::new("existing-after-failure");
+    let failed = s.failed_java_of_ours("27.0.0.1");
+    let existing = s.stray_java("27.0.1.1");
+    let marker = s.store.join("prestarter-own-java-failed");
+    let marker_contents = fs::read(&marker).unwrap();
+    let manifest = s.store.join("prestarter-java27.json");
+    let manifest_contents = fs::read(&manifest).unwrap();
+    s.offer("27.0.1.1", true);
+
+    // The server offers the existing read-only Java, not the older failed installation. Starting
+    // that foreign runtime successfully must not declare the old owned Java healthy again.
+    s.start(false, false, false).unwrap();
+    assert!(s.command().starts_with(&s.program(&existing)), "{}", s.command());
+    assert_eq!(fs::read(&marker).unwrap(), marker_contents);
+    assert!(failed.join("bin").is_dir(), "the failed owned runtime is not adopted by this fallback");
+    assert!(existing.join("bin").is_dir(), "the read-only runtime must survive");
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_contents, "the read-only Java must not replace the old manifest");
+}
+
+#[test]
 fn every_check_has_a_scene_of_its_own() {
     // The pretend folders belong to the thread that plays the scene, never to a test that only looks.
     let s = Scene::new("own-scene");
