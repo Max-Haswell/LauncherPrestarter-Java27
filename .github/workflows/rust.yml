@@ -97,7 +97,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/v17-published"
           echo "::error::Download started"
-          gh release download v17 --pattern 'Prestarter*.exe' --dir "$RUNNER_TEMP/v17-published"
+          gh release download v17 --repo "$GITHUB_REPOSITORY" --pattern 'Prestarter*.exe' --dir "$RUNNER_TEMP/v17-published"
           echo "::error::Download completed"
           python3 - "$RUNNER_TEMP/v17-published" <<'PY'
           import re
