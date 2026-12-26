@@ -94,6 +94,9 @@ pub fn install(
     on_download: &mut Progress,
     on_extract: &mut Progress,
 ) -> Result<Installed> {
+    // `fetch_manifest` validates network input already, but this function is also used by
+    // publishing and tests directly. Never move files before rejecting an invalid manifest.
+    manifest.validate()?;
     fs::create_dir_all(store)?;
     // Remember the previous installation before the new manifest is written. A stray Java
     // folder without this manifest is not ours and must never be removed here.
@@ -529,6 +532,35 @@ mod tests {
         assert!(store.join(folder).join("bin").is_dir());
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn invalid_manifest_is_rejected_before_touching_the_previous_java() {
+        let (store, _alone) = temp_store("invalid-manifest");
+        let body = tar_gz(&java_path());
+        let old = manifest(&body);
+        run(&store, body.clone(), &old).unwrap();
+        let previous_manifest = fs::read(store.join(CURRENT_FILE)).unwrap();
+
+        let mut invalid = manifest(&body);
+        invalid.version = "25.0.1".into();
+        let error = install(
+            &store,
+            &["http://127.0.0.1:1"],
+            &invalid,
+            true,
+            &mut |_, _| {},
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        let kept = installed(&store);
+        let manifest_unchanged = fs::read(store.join(CURRENT_FILE)).unwrap() == previous_manifest;
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&store).unwrap();
+
+        assert!(error.to_string().contains("Java 27"), "{error}");
+        assert!(manifest_unchanged, "an invalid manifest must not replace the old one");
+        assert_eq!(kept.expect("the previous Java must remain").manifest.version, old.version);
     }
 
     #[test]
