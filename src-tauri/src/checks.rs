@@ -704,6 +704,21 @@ fn uses_a_complete_legacy_java_copy_without_downloading_again() {
 }
 
 #[test]
+fn failed_owned_java_is_not_reused_without_system_fallback() {
+    let s = Scene::new("failed-owned-no-system");
+    let home = s.failed_java_of_ours("27.0.1.1");
+    // The archive is damaged, so reusing the remembered runtime would incorrectly hide
+    // the failure. A new download must be attempted instead of trusting the old folder.
+    s.offer("27.0.1.1", true);
+
+    let error = s.start(false, false, false).unwrap_err();
+    assert!(error.contains("Checksum"), "{error}");
+    assert!(home.join("bin").is_dir(), "a failed download must not delete the old runtime");
+    assert!(s.store.join("prestarter-own-java-failed").is_file(), "the failure marker is preserved");
+    assert!(s.command().is_empty(), "the failed runtime was not launched: {}", s.command());
+}
+
+#[test]
 fn reuses_matching_java_in_updates_even_with_a_build_suffix() {
     let s = Scene::new("existing-updates");
     let home = s.stray_java("27.0.1.1");

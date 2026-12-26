@@ -167,7 +167,41 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-#[cfg(not(windows))]
+/// Free bytes available on Unix filesystems. The test scenes keep the old
+/// deterministic behavior: only the disk tests opt into a real `statvfs` call.
+#[cfg(unix)]
+pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if crate::config::in_pretend() && !std::env::var_os("PRETEND_REAL_FREE_SPACE").is_some_and(|value| value == "1") {
+        return None;
+    }
+    #[cfg(test)]
+    if PRETEND_NO_FREE_SPACE.load(std::sync::atomic::Ordering::SeqCst)
+        && *PRETEND_NO_FREE_SPACE_OF.lock().unwrap() == Some(std::thread::current().id())
+    {
+        return None;
+    }
+    #[cfg(test)]
+    if !crate::config::in_pretend() && std::env::var_os("PRETEND_REAL_FREE_SPACE_BESIDE_SCENE").is_none() {
+        return None;
+    }
+
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is NUL-terminated and `stats` is a valid, writable statvfs value.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+        return None;
+    }
+    let block_size = if stats.f_frsize == 0 { stats.f_bsize } else { stats.f_frsize };
+    let blocks = u64::try_from(stats.f_bavail).ok()?;
+    let block_size = u64::try_from(block_size).ok()?;
+    Some(blocks.saturating_mul(block_size))
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn free_space(_dir: &Path) -> Option<u64> {
     None
 }
@@ -418,6 +452,32 @@ pub fn java_release_version(release: &str) -> Option<String> {
     })
 }
 
+/// Split a Java version into its base and optional build metadata. Both `+` and `_`
+/// spellings occur in release files and server manifests.
+fn version_parts(version: &str) -> (&str, Option<String>) {
+    if let Some(index) = version.find(['+', '_']) {
+        (
+            &version[..index],
+            Some(version[index + 1..].replace('_', "+").to_ascii_lowercase()),
+        )
+    } else {
+        (version, None)
+    }
+}
+
+/// Compare Java versions without making build metadata asymmetric. A release file that
+/// omits the build suffix can denote the same runtime as a manifest that includes it,
+/// in either direction. Two different explicit builds remain different versions.
+pub fn versions_match(existing: &str, offered: &str) -> bool {
+    let (existing_base, existing_build) = version_parts(existing);
+    let (offered_base, offered_build) = version_parts(offered);
+    existing_base == offered_base
+        && match (existing_build, offered_build) {
+            (Some(existing), Some(offered)) => existing == offered,
+            _ => true,
+        }
+}
+
 /// Whether this Java is the one the server offers. `JAVA_VERSION` usually omits the build
 /// suffix (`27.0.1.1`), while a release manifest can contain it (`27.0.1.1+5`).
 pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool {
@@ -425,14 +485,8 @@ pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool 
         return false;
     };
     let lines: Vec<String> = BufReader::new(file).lines().map_while(|line| line.ok()).collect();
-    java_release_version(&lines.join("\n")).is_some_and(|version| {
-        let existing_has_build = version.contains('+') || version.contains('_');
-        let offered_has_build = offered.version.contains('+') || offered.version.contains('_');
-        let existing_base = version.split(['+', '_']).next().unwrap_or(version.as_str());
-        let offered_base = offered.version.split(['+', '_']).next().unwrap_or(offered.version.as_str());
-        version == offered.version
-            || (!existing_has_build && offered_has_build && existing_base == offered_base)
-    })
+    java_release_version(&lines.join("\n"))
+        .is_some_and(|version| versions_match(&version, &offered.version))
 }
 
 /// Append a line with the time and version to `logs/prestarter.log`.
@@ -594,6 +648,15 @@ mod tests {
         let release = "IMPLEMENTOR=\"BellSoft\"\nJAVA_VERSION=\"27.0.1.1\"\nOS_ARCH=\"x86_64\"";
         assert_eq!(java_release_version(release).as_deref(), Some("27.0.1.1"));
         assert_eq!(java_release_version("OS_ARCH=\"x86_64\""), None);
+    }
+
+    #[test]
+    fn normalizes_java_build_suffixes_symmetrically() {
+        assert!(versions_match("27.0.1.1", "27.0.1.1+5"));
+        assert!(versions_match("27.0.1.1+5", "27.0.1.1"));
+        assert!(versions_match("27.0.1.1+5", "27.0.1.1_5"));
+        assert!(!versions_match("27.0.1.1+5", "27.0.1.1+6"));
+        assert!(!versions_match("27.0.1.1", "27.0.2"));
     }
 
     #[test]

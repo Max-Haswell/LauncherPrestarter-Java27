@@ -99,12 +99,15 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            binary: Prestarter
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            binary: Prestarter.exe
           - name: windows-aarch64
             os: windows-latest
             target: aarch64-pc-windows-msvc
+            binary: Prestarter.exe
 
     runs-on: ${{ matrix.os }}
 
@@ -180,6 +183,10 @@ jobs:
       - name: Build (tauri, target ${{ matrix.target }})
         run: yarn tauri build --target ${{ matrix.target }}
 
+      - name: Verify required binary artifact
+        shell: bash
+        run: test -f "src-tauri/target/${{ matrix.target }}/release/${{ matrix.binary }}"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -211,8 +218,8 @@ jobs:
           path: all-platforms-builds.zip
 
   release:
-    needs: [build, prepare]
-    if: ${{ always() && needs.build.result == 'success' && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' }}
+    needs: [build, prepare, package]
+    if: ${{ always() && needs.build.result == 'success' && needs.prepare.result == 'success' && needs.package.result == 'success' && needs.prepare.outputs.tag != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

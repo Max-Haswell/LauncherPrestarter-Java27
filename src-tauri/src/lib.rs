@@ -190,7 +190,22 @@ pub(crate) fn update_and_spawn(
 
     // A Java of this prestarter that did not start the launcher the last time is never used again,
     // whatever the server offers: the game starts with the Java of the launcher instead.
-    let ours_failed = failed_before(store);
+    let failed_sha = failed_sha256(store);
+    let ours_failed = failed_sha.is_some();
+    // The marker and manifest together identify the failed owned runtime. This remains
+    // useful when the runtime is locked or marked unfinished and `installed` returns None.
+    let failed_root = install::remembered(store).and_then(|java| {
+        failed_sha
+            .as_ref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(&java.manifest.sha256))
+            .then_some(java.java_home)
+    });
+    let skip_failed_java = failed_root.is_some();
+    let is_failed_java = |java_home: &Path| {
+        failed_root
+            .as_ref()
+            .is_some_and(|root| runner::java_root(java_home) == root.as_path())
+    };
     if let (true, Some(system)) = (ours_failed, &system) {
         system::log(store, &format!("The Java of this prestarter could not be used. Trying the Java in {}", system.java_home.display()));
         return launch_with_system_java(store, system, true, started, min_time, report);
@@ -206,7 +221,9 @@ pub(crate) fn update_and_spawn(
     if let Some(system) = &system {
         match fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY) {
             Ok((manifest, server)) => {
-                let current_is_offer = current.as_ref().is_some_and(|java| java.manifest.version == manifest.version);
+                let current_is_offer = current
+                    .as_ref()
+                    .is_some_and(|java| system::versions_match(&java.manifest.version, &manifest.version));
                 if current.is_some() && !current_is_offer && system::same_java(&system.java_home, &manifest) {
                     system::log(store, &format!("The Java in {} is already the one of the server", system.java_home.display()));
                     return launch_with_system_java(store, system, ours_failed, started, min_time, report);
@@ -238,7 +255,7 @@ pub(crate) fn update_and_spawn(
     // invents ownership for a Java that belongs to the launcher.
     if let Ok((manifest, _)) = &fetched {
         let current_is_offer = current.as_ref().is_some_and(|java| {
-            java.manifest.version == manifest.version
+            system::versions_match(&java.manifest.version, &manifest.version)
                 && java.manifest.sha256.eq_ignore_ascii_case(&manifest.sha256)
         });
         if !reinstall && !current_is_offer {
@@ -246,7 +263,8 @@ pub(crate) fn update_and_spawn(
                 .into_iter()
                 .chain(runner::our_java_folders(store))
                 .chain(system::find_java_in(store))
-                .filter_map(|java_home| runner::java_home_in(&java_home));
+                .filter_map(|java_home| runner::java_home_in(&java_home))
+                .filter(|java_home| !is_failed_java(java_home));
             if let Some(java_home) = existing.find(|java_home| system::same_java(java_home, manifest)) {
                 system::log(store, &format!("Using the existing Java in {}", java_home.display()));
                 return launch_with_existing_java(store, &java_home, system.as_ref(), ours_failed, started, min_time, report);
@@ -260,7 +278,8 @@ pub(crate) fn update_and_spawn(
         match install::installed(store) {
             Some(java)
                 if !reinstall
-                    && java.manifest.version == manifest.version
+                    && !skip_failed_java
+                    && system::versions_match(&java.manifest.version, &manifest.version)
                     && java.manifest.sha256.eq_ignore_ascii_case(&manifest.sha256) =>
             {
                 Ok(java)
@@ -282,7 +301,7 @@ pub(crate) fn update_and_spawn(
     // Java of an installed launcher: the player never has to delete anything.
     let java = match (update, current, system::find_launcher_java(store).filter(|_| use_system)) {
         (Ok(java), _, _) => java,
-        (Err(e), Some(java), system) if !reinstall || system.is_none() => {
+        (Err(e), Some(java), system) if !skip_failed_java && (!reinstall || system.is_none()) => {
             system::log(store, &format!("Java update failed, using the installed one: {e:#}"));
             // A damaged Java is never started: the next try downloads it again.
             let reason = format!("{e:#}");
@@ -293,7 +312,9 @@ pub(crate) fn update_and_spawn(
             java
         }
         (Err(e), None, None) => {
-            if let Some(java_home) = system::find_existing_java(store, use_system) {
+            if let Some(java_home) = system::find_existing_java(store, use_system)
+                .filter(|java_home| !is_failed_java(java_home))
+            {
                 system::log(store, &format!("Java cannot be installed ({e:#}). Trying the existing Java in {}", java_home.display()));
                 return launch_with_existing_java(store, &java_home, None, ours_failed, started, min_time, report);
             }
@@ -337,12 +358,15 @@ pub(crate) fn update_and_spawn(
 /// Remembers, in the game folder, that a Java of this prestarter did not start the launcher.
 const FAILED_FILE: &str = "prestarter-own-java-failed";
 
-fn failed_before(store: &Path) -> bool {
+fn failed_sha256(store: &Path) -> Option<String> {
     #[cfg(test)]
     if !config::may_touch(store) {
-        return false;
+        return None;
     }
-    std::fs::read_to_string(store.join(FAILED_FILE)).is_ok_and(|sha256| !sha256.trim().is_empty())
+    std::fs::read_to_string(store.join(FAILED_FILE))
+        .ok()
+        .map(|sha256| sha256.trim().to_string())
+        .filter(|sha256| !sha256.is_empty())
 }
 
 fn remember_failure(store: &Path, java: &install::Installed) {

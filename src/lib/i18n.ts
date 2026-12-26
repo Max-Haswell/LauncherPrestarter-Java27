@@ -12,12 +12,21 @@ export function fromSharedLanguage(code: unknown): Language | undefined {
 
 /** The player's earlier choice, otherwise the language of the system. */
 export function initialLanguage(): Language {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    let saved: string | null = null;
+    try {
+        saved = localStorage.getItem(STORAGE_KEY);
+    } catch {
+        // A restricted WebView can disable storage; the shared language file still works.
+    }
     return languages.find((code) => code === saved) ?? (navigator.language.startsWith("ru") ? "ru" : "en");
 }
 
 export function saveLanguage(language: Language) {
-    localStorage.setItem(STORAGE_KEY, language);
+    try {
+        localStorage.setItem(STORAGE_KEY, language);
+    } catch {
+        // Do not prevent the UI or the Tauri language command when storage is unavailable.
+    }
 }
 
 /** Technical messages of the prestarter in the language of the window. */

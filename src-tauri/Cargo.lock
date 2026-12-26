@@ -10,6 +10,7 @@ dependencies = [
  "aws-lc-rs",
  "dirs-next",
  "flate2",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

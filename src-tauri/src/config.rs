@@ -407,7 +407,6 @@ pub fn java_dir_suffix() -> String {
 
 /// Create a store folder and check that it is actually writable. Merely creating a folder is not
 /// enough: an existing folder can still be read-only or protected by Windows.
-#[cfg(any(windows, test))]
 fn ensure_writable_store_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|e| anyhow!("Cannot create folder {}: {e}", dir.display()))?;
@@ -550,6 +549,8 @@ pub fn store_dir() -> Result<PathBuf> {
     #[allow(unreachable_code)]
     {
     let data = dirs_next::data_dir().ok_or_else(|| anyhow!("Cannot find AppData directory"))?;
-    Ok(data.join("GravitLauncherStore"))
+    let store = data.join("GravitLauncherStore");
+    ensure_writable_store_dir(&store)?;
+    Ok(store)
     }
 }

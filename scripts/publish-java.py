@@ -113,7 +113,13 @@ def read_release_file(folder):
 
 
 def folder_platform(properties):
-    system = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(properties.get("OS_NAME"))
+    system = {
+        "Windows": "windows",
+        "Linux": "linux",
+        "Darwin": "macos",
+        "Mac OS X": "macos",
+        "macOS": "macos",
+    }.get(properties.get("OS_NAME"))
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "aarch64"}.get(properties.get("OS_ARCH"))
     platform = f"{system}-{arch}"
     if platform not in PLATFORMS:
@@ -172,7 +178,9 @@ def publish_folder(folder, output, platform=None):
             digest.update(chunk)
     sha256, size = digest.hexdigest(), os.path.getsize(temporary)
     # The checksum in the name keeps players on the old manifest from getting a different file.
-    filename = f"jre-{version}-{platform}-{sha256[:8]}.{extension}"
+    # Keep '+' out of URLs, as in the downloaded-asset publisher above.
+    filename_version = version.replace("+", "_")
+    filename = f"jre-{filename_version}-{platform}-{sha256[:8]}.{extension}"
     os.replace(temporary, os.path.join(output, filename))
 
     manifest = {"version": version, "filename": filename, "size": size, "sha256": sha256}

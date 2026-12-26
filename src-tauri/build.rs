@@ -26,6 +26,10 @@ fn check_java_url() {
         );
     }
     println!("cargo:rustc-env=PRESTARTER_JAVA_URL={}", urls.join(" "));
+    println!(
+        "cargo:rustc-env=PRESTARTER_ALLOW_HTTP={}",
+        if allow_http { "1" } else { "0" }
+    );
 }
 
 /// Optional Ed25519 key: when set, only Java manifests signed with it are accepted.

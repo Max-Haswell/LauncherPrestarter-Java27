@@ -72,8 +72,13 @@
     }
 
     async function copyError() {
-        await navigator.clipboard.writeText(`Haswell.Test Prestarter ${version}\n${error}`);
-        copied = true;
+        try {
+            await navigator.clipboard.writeText(`Haswell.Test Prestarter ${version}\n${error}`);
+            copied = true;
+        } catch (e) {
+            // Clipboard permission can be denied by the WebView; keep the error visible.
+            console.error("Cannot copy the error", e);
+        }
     }
 
     /** `onlyInstalled` true starts the launcher with the Java of the installed launcher: nothing is downloaded or replaced. */

@@ -111,17 +111,25 @@ pub fn install(
     let downloaded = fs::metadata(&archive).map_or(0, |m| m.len());
     let needed = manifest.size.saturating_mul(4).saturating_sub(downloaded);
     check_free_space(free_space(store), needed)?;
-    let temp = store.join(format!("{TEMP_PREFIX}{}", std::process::id()));
-    remove_if_exists(&temp)?;
-    fs::create_dir_all(&temp)?;
+    // A PID can be reused after a crash. Never recursively delete a pre-existing
+    // directory with that name: it may contain a runtime or another user's files.
+    let temp = create_temp_dir(store)?;
 
     let result = install_from(store, &temp, base_urls, manifest, allow_pending, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
     match result {
         Ok(installed) => {
             let _ = fs::remove_file(&archive);
-            let _ = fs::remove_dir_all(store.join(format!("{REPLACED_PREFIX}{}", std::process::id())));
-            cleanup(store);
+            // Other builds' `.part` files are resumable downloads and must survive.
+            // Remove a replacement directory only when the pre-install manifest proves
+            // that this Prestarter owned the runtime moved into it.
+            let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
+            if previous
+                .as_ref()
+                .is_some_and(|old| java_root(&old.java_home) == replaced.as_path())
+            {
+                let _ = fs::remove_dir_all(replaced);
+            }
             // A newer build replaces only Java that this prestarter installed itself. If the
             // old folder is still in use, removal fails and it is left for the next cleanup.
             if let Some(previous) = previous {
@@ -167,10 +175,11 @@ fn install_from(
         extract_tar_gz(&archive, &unpacked, on_extract)?;
     }
 
-    let root = single_child_dir(&unpacked)?.unwrap_or(unpacked);
-    let Some(root_java_home) = java_home_in(&root) else {
+    let Some(root) = java_archive_root(&unpacked)? else {
         bail!("The downloaded archive does not contain a Java executable");
     };
+    let root_java_home = java_home_in(&root)
+        .ok_or_else(|| anyhow!("The downloaded archive does not contain a Java executable"))?;
 
     let target = java_dir(store, manifest);
     // A directory with the right name is not automatically ours. In particular, a launcher
@@ -191,7 +200,7 @@ fn install_from(
     if replaced.exists() {
         // A stale replacement may contain a runtime moved by an older version. Only an empty
         // temporary directory is safe to discard; never delete a Java layout or unknown files.
-        if has_java_bin(&replaced) || !directory_is_empty(&replaced) {
+        if has_java_bin(&replaced) || !directory_has_no_files(&replaced) {
             return Err(anyhow!("Cannot use the replacement folder {}; it contains files or Java", replaced.display()));
         }
         remove_if_exists(&replaced)?;
@@ -248,6 +257,26 @@ pub fn may_stay_in_use(store: &Path, target: &Path) -> bool {
     })
 }
 
+fn create_temp_dir(store: &Path) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for sequence in 0..1000u32 {
+        let path = store.join(format!("{TEMP_PREFIX}{pid}-{nonce}-{sequence}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Cannot allocate a unique temporary installation folder",
+    ))
+}
+
 fn remove_if_exists(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -255,17 +284,51 @@ fn remove_if_exists(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn directory_is_empty(dir: &Path) -> bool {
-    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+/// Whether a directory tree contains no files or links. Empty directories are safe
+/// to remove; an unreadable entry is treated as content and preserved.
+fn directory_has_no_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        if kind.is_dir() {
+            if !directory_has_no_files(&entry.path()) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
-fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let mut entries = fs::read_dir(dir)?;
-    let (Some(first), None) = (entries.next(), entries.next()) else {
-        return Ok(None);
-    };
-    let path = first?.path();
-    Ok(path.is_dir().then_some(path))
+/// Find the installation root without rejecting harmless archive metadata such as
+/// `__MACOSX`. If more than one Java installation is present, refuse to guess.
+fn java_archive_root(dir: &Path) -> io::Result<Option<PathBuf>> {
+    if java_home_in(dir).is_some() {
+        return Ok(Some(dir.to_path_buf()));
+    }
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && java_home_in(&entry.path()).is_some() {
+            candidates.push(entry.path());
+        }
+    }
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Archive contains multiple Java installations",
+        )),
+    }
 }
 
 /// Unpacking folders left by a closed or crashed prestarter. Only one prestarter
@@ -278,21 +341,14 @@ pub fn remove_temp_folders(store: &Path) {
         return;
     }
     for entry in entries_starting_with(store, TEMP_PREFIX) {
-        if !has_java_bin(&entry) {
+        if !has_java_bin(&entry) && directory_has_no_files(&entry) {
             let _ = fs::remove_dir_all(entry);
         }
     }
     for entry in entries_starting_with(store, REPLACED_PREFIX) {
-        if !has_java_bin(&entry) && directory_is_empty(&entry) {
+        if !has_java_bin(&entry) && directory_has_no_files(&entry) {
             let _ = fs::remove_dir_all(entry);
         }
-    }
-}
-
-/// Best-effort removal of unfinished downloads of builds that are no longer offered.
-fn cleanup(store: &Path) {
-    for entry in entries_starting_with(store, PARTIAL_PREFIX) {
-        let _ = fs::remove_file(entry);
     }
 }
 
@@ -315,6 +371,8 @@ fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<(
             .enclosed_name()
             .ok_or_else(|| anyhow!("Unsafe path in archive: {}", entry.name()))?;
         let path = dest.join(relative);
+        #[cfg(unix)]
+        let unix_mode = entry.unix_mode();
         if entry.is_dir() {
             fs::create_dir_all(path)?;
         } else {
@@ -323,6 +381,11 @@ fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<(
             }
             io::copy(&mut entry, &mut File::create(&path)?)
                 .with_context(|| format!("Cannot unpack {}", path.display()))?;
+            #[cfg(unix)]
+            if let Some(mode) = unix_mode {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            }
         }
         progress(i as u64 + 1, total);
     }
@@ -542,10 +605,61 @@ mod tests {
         let unknown = store.join(format!("{REPLACED_PREFIX}100"));
         fs::create_dir_all(&unknown).unwrap();
         fs::write(unknown.join("keep-me"), b"unknown").unwrap();
+        let temporary_unknown = store.join(format!("{TEMP_PREFIX}101"));
+        fs::create_dir_all(&temporary_unknown).unwrap();
+        fs::write(temporary_unknown.join("keep-me"), b"unknown").unwrap();
 
         remove_temp_folders(&store);
         assert!(temporary_java.exists(), "a possible runtime in a temporary folder is preserved");
         assert_eq!(fs::read(unknown.join("keep-me")).unwrap(), b"unknown");
+        assert_eq!(fs::read(temporary_unknown.join("keep-me")).unwrap(), b"unknown");
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn successful_install_preserves_other_partial_downloads() {
+        let (store, _alone) = temp_store("other-partial");
+        let body = tar_gz(&java_path());
+        let current = manifest(&body);
+        let mut other = current.clone();
+        other.sha256 = "1".repeat(64);
+        let other_partial = partial_file(&store, &other);
+        fs::create_dir_all(&store).unwrap();
+        fs::write(&other_partial, b"resume me").unwrap();
+
+        run(&store, body, &current).unwrap();
+        assert_eq!(fs::read(&other_partial).unwrap(), b"resume me");
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn install_does_not_delete_a_stale_pid_temporary_folder() {
+        let (store, _alone) = temp_store("stale-temp-pid");
+        let stale = store.join(format!("{TEMP_PREFIX}{}", std::process::id()));
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("keep-me"), b"unknown").unwrap();
+        let body = tar_gz(&java_path());
+        let offered = manifest(&body);
+
+        run(&store, body, &offered).unwrap();
+        assert_eq!(fs::read(stale.join("keep-me")).unwrap(), b"unknown");
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn archive_metadata_does_not_hide_the_java_root() {
+        let (store, _alone) = temp_store("archive-metadata");
+        let java_root = store.join("jre");
+        let executable = crate::runner::java_executable_file(&java_root);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        fs::create_dir_all(store.join("__MACOSX")).unwrap();
+        fs::write(store.join("__MACOSX/metadata"), b"metadata").unwrap();
+
+        assert_eq!(java_archive_root(&store).unwrap(), Some(java_root));
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }

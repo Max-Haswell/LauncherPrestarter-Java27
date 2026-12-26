@@ -47,9 +47,32 @@ impl Manifest {
     }
 }
 
+/// Whether a URL is allowed by the build-time transport policy. Redirects use the
+/// same check, so an HTTPS address cannot be downgraded to plaintext HTTP.
+fn url_allowed(url: &str, allow_http: bool) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https" || (allow_http && url.scheme() == "http")
+    })
+}
+
 /// `offset` above zero asks the server for the rest of the file only.
 fn get(url: &str, timeout: Option<Duration>, offset: u64) -> Result<Response> {
-    let mut builder = Client::builder().connect_timeout(Duration::from_secs(5));
+    let allow_http = env!("PRESTARTER_ALLOW_HTTP") == "1";
+    if !url_allowed(url, allow_http) {
+        bail!("Unsafe Java server URL: {url}");
+    }
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else if !url_allowed(attempt.url().as_str(), allow_http) {
+            attempt.error("Refusing an insecure Java server redirect")
+        } else {
+            attempt.follow()
+        }
+    });
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(redirect);
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
@@ -349,6 +372,15 @@ mod tests {
         assert!(verify_signature(KEY, br#"{"version":"28"}"#, SIGNATURE).is_err());
         assert!(verify_signature(KEY, br#"{"version":"27"}"#, "00").is_err());
         assert!(verify_signature(KEY, br#"{"version":"27"}"#, "zz").is_err());
+    }
+
+    #[test]
+    fn transport_policy_rejects_plaintext_and_redirect_downgrades() {
+        assert!(url_allowed("https://java.example.test/jre.tar.gz", false));
+        assert!(!url_allowed("http://java.example.test/jre.tar.gz", false));
+        assert!(url_allowed("http://127.0.0.1:8080/jre.tar.gz", true));
+        assert!(!url_allowed("file:///tmp/jre.tar.gz", true));
+        assert!(!url_allowed("not a URL", true));
     }
 
     #[test]

@@ -30,6 +30,7 @@ sha2 = "0.10"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 dirs-next = "2.0"
 flate2 = "1.1.2"
+libc = "0.2"
 tar = "0.4.46"
 
 [patch.crates-io]
