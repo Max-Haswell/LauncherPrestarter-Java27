@@ -11,6 +11,7 @@ import argparse
 import os
 import pathlib
 import sys
+import tempfile
 
 
 def crypto():
@@ -29,19 +30,46 @@ def public_hex(key):
     ).hex()
 
 
+def write_atomically(path, data):
+    """Replace path without following a pre-existing symbolic link."""
+    path = pathlib.Path(path)
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        # Signatures are published files, not private keys. Set the mode while fd is open.
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o644)
+        else:
+            os.chmod(temporary, 0o644)
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def keygen(path):
     if path.is_symlink() or path.exists():
         sys.exit(f"{path} already exists, not overwriting it")
     serialization, Ed25519PrivateKey = crypto()
     key = Ed25519PrivateKey.generate()
-    # Exclusive creation also rejects a dangling symlink instead of following it.
-    with path.open("xb") as file:
+    # Create the private key with its final permissions. Opening first and chmodding later
+    # leaves a briefly readable (or permanently readable after a chmod failure) key.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb") as file:
         file.write(key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         ))
-    path.chmod(0o600)
     print(f"Private key saved to {path}. Never share it.")
     print(f"Public key: {public_hex(key)}")
 
@@ -62,14 +90,20 @@ def key_is_inside_folder(key_path, folder):
 def sign(key_path, folder):
     if key_is_inside_folder(key_path, folder):
         sys.exit("The private key is inside the published folder. Move it away first")
-    serialization, _ = crypto()
-    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
     manifests = sorted(folder.glob("*.json"))
     if not manifests:
         sys.exit(f"No manifests (*.json) in {folder}")
+    # A manifest link could read a private key or another file outside the published folder.
+    # Validate every input before writing any signature, so a bad later input cannot leave a
+    # partially refreshed set of signatures.
+    if any(manifest.is_symlink() for manifest in manifests):
+        sys.exit("Refusing to sign a manifest that is a symbolic link")
+    serialization, _ = crypto()
+    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
     for manifest in manifests:
         signature = key.sign(manifest.read_bytes()).hex()
-        pathlib.Path(f"{manifest}.sig").write_text(signature, encoding="ascii")
+        # write_atomically replaces a stale `.sig` link itself instead of overwriting its target.
+        write_atomically(pathlib.Path(f"{manifest}.sig"), signature.encode("ascii"))
         print(f"Signed {manifest}")
 
 

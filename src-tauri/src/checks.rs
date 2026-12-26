@@ -761,6 +761,20 @@ fn uses_a_complete_legacy_java_copy_without_downloading_again() {
 }
 
 #[test]
+fn reuses_a_legacy_java_without_release_metadata() {
+    let s = Scene::new("existing-legacy-no-release");
+    let home = s.store.join("jre-own-3");
+    make_java(&home, "27.0.1.1");
+    fs::remove_file(home.join("release")).unwrap();
+
+    // Cleanup runs before fallback discovery. This older runtime must survive cleanup and be
+    // usable offline instead of being mistaken for an incomplete temporary copy.
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(home.join("bin").is_dir(), "the read-only runtime must survive");
+}
+
+#[test]
 fn failed_owned_java_is_not_reused_without_system_fallback() {
     let s = Scene::new("failed-owned-no-system");
     let home = s.failed_java_of_ours("27.0.1.1");

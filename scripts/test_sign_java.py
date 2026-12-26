@@ -1,13 +1,60 @@
 #!/usr/bin/env python3
 """Regression tests for keeping the signing key out of published files."""
 import importlib.util
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("sign_java", Path(__file__).with_name("sign-java.py"))
 sign_java = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sign_java)
+
+
+class FakePrivateKey:
+    @classmethod
+    def generate(cls):
+        return cls()
+
+    def private_bytes(self, *args):
+        return b"private"
+
+    def public_key(self):
+        return FakePublicKey()
+
+    def sign(self, message):
+        return b"signature"
+
+
+class FakePublicKey:
+    def public_bytes(self, *args):
+        return b"public"
+
+
+class FakeSerialization:
+    class Encoding:
+        PEM = "PEM"
+        Raw = "Raw"
+
+    class PrivateFormat:
+        PKCS8 = "PKCS8"
+
+    class PublicFormat:
+        Raw = "Raw"
+
+    @staticmethod
+    def NoEncryption():
+        return None
+
+    @staticmethod
+    def load_pem_private_key(data, password=None):
+        return FakePrivateKey()
+
+
+def fake_crypto():
+    return FakeSerialization, FakePrivateKey
 
 
 class SignJavaTests(unittest.TestCase):
@@ -28,6 +75,64 @@ class SignJavaTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error:
                 sign_java.sign(published_key, published)
             self.assertIn("inside the published folder", str(error.exception))
+
+    def test_signature_symlink_is_replaced_without_overwriting_its_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            published = root / "published"
+            published.mkdir()
+            key = root / "private.key"
+            key.write_bytes(b"key")
+            (published / "windows.json").write_bytes(b"{}")
+            outside = root / "outside.txt"
+            outside.write_text("must not change", encoding="utf-8")
+            signature = published / "windows.json.sig"
+            try:
+                signature.symlink_to(outside)
+            except OSError as error:
+                self.skipTest(f"symbolic links are unavailable: {error}")
+
+            with patch.object(sign_java, "crypto", side_effect=fake_crypto):
+                sign_java.sign(key, published)
+
+            self.assertFalse(signature.is_symlink())
+            self.assertEqual(signature.read_text(encoding="ascii"), b"signature".hex())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "must not change")
+
+    def test_manifest_symlink_is_rejected_before_any_signature_is_written(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            published = root / "published"
+            published.mkdir()
+            key = root / "private.key"
+            key.write_bytes(b"key")
+            outside = root / "outside.json"
+            outside.write_bytes(b"{}")
+            manifest = published / "windows.json"
+            try:
+                manifest.symlink_to(outside)
+            except OSError as error:
+                self.skipTest(f"symbolic links are unavailable: {error}")
+
+            with patch.object(sign_java, "crypto", side_effect=fake_crypto):
+                with self.assertRaises(SystemExit):
+                    sign_java.sign(key, published)
+
+            self.assertFalse((published / "windows.json.sig").exists())
+            self.assertEqual(outside.read_bytes(), b"{}")
+
+    def test_keygen_sets_owner_only_permissions_at_creation(self):
+        if os.name == "nt":
+            self.skipTest("Unix permission bits are not meaningful on Windows")
+        with tempfile.TemporaryDirectory() as temporary:
+            key = Path(temporary) / "private.key"
+            with (
+                patch.object(sign_java, "crypto", side_effect=fake_crypto),
+                # Simulate a chmod failure/ignored chmod: creation must already be safe.
+                patch.object(Path, "chmod", lambda self, mode: None),
+            ):
+                sign_java.keygen(key)
+            self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

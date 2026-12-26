@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import tarfile
+import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
@@ -63,10 +64,44 @@ def find_release(version):
     return release
 
 
+def temporary_output(path):
+    """Create a fresh regular file beside path, never following an old `.part` link.
+
+    `mkstemp` uses owner-only permissions; published files must instead remain readable by
+    the web server, as ordinary files created with the process umask would be. Remove the
+    legacy temporary path itself (not its target) so no stale link remains published.
+    """
+    path = os.fspath(path)
+    try:
+        os.remove(path + ".part")
+    except FileNotFoundError:
+        pass
+    directory = os.path.dirname(path) or "."
+    prefix = "." + os.path.basename(path) + "."
+    fd, temporary = tempfile.mkstemp(prefix=prefix, suffix=".part", dir=directory)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o644)
+    else:
+        os.chmod(temporary, 0o644)
+    return fd, temporary
+
+
+def remove_if_exists(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 def write_atomically(path, data):
-    with open(path + ".part", "wb") as file:
-        file.write(data)
-    os.replace(path + ".part", path)
+    fd, temporary = temporary_output(path)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+        os.replace(temporary, path)
+    except BaseException:
+        remove_if_exists(temporary)
+        raise
 
 
 def publish(release, platform, output):
@@ -85,15 +120,22 @@ def publish(release, platform, output):
     path = os.path.join(output, filename)
     digest, size = hashlib.sha256(), 0
     print(f"Downloading {asset_name}")
-    with open_url(asset["browser_download_url"]) as response, open(path + ".part", "wb") as file:
-        while chunk := response.read(1024 * 1024):
-            file.write(chunk)
-            digest.update(chunk)
-            size += len(chunk)
-    if size != asset["size"] or digest.hexdigest() != expected:
-        os.remove(path + ".part")
-        sys.exit(f"{asset_name} is damaged, nothing was published for {platform}")
-    os.replace(path + ".part", path)
+    fd, temporary = temporary_output(path)
+    try:
+        with open_url(asset["browser_download_url"]) as response, os.fdopen(fd, "wb") as file:
+            while chunk := response.read(1024 * 1024):
+                file.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        if size != asset["size"] or digest.hexdigest() != expected:
+            raise ValueError(f"{asset_name} is damaged, nothing was published for {platform}")
+        os.replace(temporary, path)
+    except ValueError as error:
+        remove_if_exists(temporary)
+        sys.exit(str(error))
+    except BaseException:
+        remove_if_exists(temporary)
+        raise
 
     manifest = {"version": tag, "filename": filename, "size": size, "sha256": expected}
     write_atomically(os.path.join(output, f"{platform}.json"), json.dumps(manifest, indent=2).encode())
@@ -158,6 +200,8 @@ def make_archive(folder, path, extension):
     """Pack the folder under a single `jre/` directory. Unchanged files give identical archives."""
     if extension not in ("zip", "tar.gz"):
         raise ValueError(f"Unsupported archive extension: {extension}")
+    if os.path.islink(path):
+        raise ValueError(f"Refusing to overwrite a symbolic link: {path}")
     validate_source_tree(folder, extension)
     if extension == "zip":
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -198,23 +242,28 @@ def publish_folder(folder, output, platform=None):
 
     os.makedirs(output, exist_ok=True)
     extension = PLATFORMS[platform]
-    temporary = os.path.join(output, f"{platform}.{extension}.part")
+    fd, temporary = temporary_output(os.path.join(output, f"{platform}.{extension}"))
+    os.close(fd)
     print(f"Packing {folder} for {platform}, this takes a while")
     try:
         make_archive(folder, temporary, extension)
-    except ValueError as error:
-        sys.exit(str(error))
 
-    digest = hashlib.sha256()
-    with open(temporary, "rb") as file:
-        while chunk := file.read(1024 * 1024):
-            digest.update(chunk)
-    sha256, size = digest.hexdigest(), os.path.getsize(temporary)
-    # The checksum in the name keeps players on the old manifest from getting a different file.
-    # Keep '+' out of URLs, as in the downloaded-asset publisher above.
-    filename_version = version.replace("+", "_")
-    filename = f"jre-{filename_version}-{platform}-{sha256[:8]}.{extension}"
-    os.replace(temporary, os.path.join(output, filename))
+        digest = hashlib.sha256()
+        with open(temporary, "rb") as file:
+            while chunk := file.read(1024 * 1024):
+                digest.update(chunk)
+        sha256, size = digest.hexdigest(), os.path.getsize(temporary)
+        # The checksum in the name keeps players on the old manifest from getting a different file.
+        # Keep '+' out of URLs, as in the downloaded-asset publisher above.
+        filename_version = version.replace("+", "_")
+        filename = f"jre-{filename_version}-{platform}-{sha256[:8]}.{extension}"
+        os.replace(temporary, os.path.join(output, filename))
+    except ValueError as error:
+        remove_if_exists(temporary)
+        sys.exit(str(error))
+    except BaseException:
+        remove_if_exists(temporary)
+        raise
 
     manifest = {"version": version, "filename": filename, "size": size, "sha256": sha256}
     write_atomically(os.path.join(output, f"{platform}.json"), json.dumps(manifest, indent=2).encode())

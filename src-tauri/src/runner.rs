@@ -569,7 +569,12 @@ fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
 /// A complete runtime is still usable Java, even when its old name was `jre-own-*`.
 /// Do not mistake it for a disposable temporary copy and delete the only installed runtime.
 fn complete_java_copy(path: &Path) -> bool {
-    java_home_in(path).is_some_and(|home| home.join("release").is_file())
+    java_home_in(path).is_some_and(|home| {
+        let release = home.join("release");
+        // Older complete runtimes may not have release metadata. Missing or unreadable
+        // metadata must not make the only runtime disposable; a non-file entry is incomplete.
+        !release.exists() || release.is_file()
+    })
 }
 
 /// Remove incomplete legacy temporary Java copies only when no running Java executable belongs

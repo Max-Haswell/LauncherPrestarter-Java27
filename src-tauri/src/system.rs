@@ -276,11 +276,9 @@ pub fn find_existing_java_in_store(dir: &Path) -> Option<std::path::PathBuf> {
         let Some(home) = crate::runner::java_home_in(&root) else {
             continue;
         };
-        let java27 = fs::read_to_string(home.join("release"))
-            .ok()
-            .and_then(|release| java_release_version(&release))
-            .is_some_and(|version| version.split(['.', '+', '-', '_']).next() == Some("27"));
-        if java27 {
+        // Use the same rule as `updates`: older runtimes may not have a release file, but an
+        // explicit different Java major must not be selected from a `jre-27*`/legacy name.
+        if compatible_java_release(&home) {
             return Some(home);
         }
     }

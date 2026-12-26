@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Regression tests for Java publishing helpers."""
+import hashlib
 import importlib.util
+import io
 import json
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("publish_java", Path(__file__).with_name("publish-java.py"))
 publish_java = importlib.util.module_from_spec(spec)
@@ -81,6 +84,93 @@ class PublishJavaTests(unittest.TestCase):
             self.assertIn("27.0.1.1_5", manifest["filename"])
             self.assertNotIn("+", manifest["filename"])
             self.assertTrue((output / manifest["filename"]).is_file())
+
+    def test_atomic_write_does_not_follow_a_stale_part_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "published"
+            output.mkdir()
+            outside = root / "outside.txt"
+            outside.write_text("must not change", encoding="utf-8")
+            part = output / "windows-amd64.json.part"
+            try:
+                part.symlink_to(outside)
+            except OSError as error:
+                self.skipTest(f"symbolic links are unavailable: {error}")
+
+            publish_java.write_atomically(str(output / "windows-amd64.json"), b'{"published":true}')
+
+            manifest = output / "windows-amd64.json"
+            self.assertFalse(manifest.is_symlink())
+            self.assertEqual(manifest.read_bytes(), b'{"published":true}')
+            self.assertEqual(outside.read_text(encoding="utf-8"), "must not change")
+
+    def test_downloaded_asset_does_not_follow_its_legacy_part_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "published"
+            output.mkdir()
+            body = b"archive"
+            tag = "27.0.1.1+5"
+            platform = "linux-amd64"
+            filename = f"jre-{tag.replace('+', '_')}-{platform}.tar.gz"
+            outside = root / "outside.txt"
+            outside.write_text("must not change", encoding="utf-8")
+            part = output / f"{filename}.part"
+            try:
+                part.symlink_to(outside)
+            except OSError as error:
+                self.skipTest(f"symbolic links are unavailable: {error}")
+            asset_name = f"bellsoft-jre{tag}-{platform}-full.tar.gz"
+            release = {
+                "tag_name": tag,
+                "assets": [{
+                    "name": asset_name,
+                    "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                    "size": len(body),
+                    "browser_download_url": "https://example.test/java",
+                }],
+            }
+
+            with patch.object(publish_java, "open_url", return_value=io.BytesIO(body)):
+                publish_java.publish(release, platform, str(output))
+
+            archive = output / filename
+            self.assertFalse(archive.is_symlink())
+            self.assertEqual(archive.read_bytes(), body)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "must not change")
+            self.assertFalse(part.is_symlink())
+            self.assertFalse(part.exists())
+
+    def test_folder_publish_does_not_follow_an_archive_part_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "jre"
+            (source / "bin").mkdir(parents=True)
+            (source / "bin" / "java").write_bytes(b"java")
+            (source / "release").write_text(
+                'JAVA_VERSION="27.0.1.1"\n'
+                'OS_NAME="Linux"\n'
+                'OS_ARCH="x86_64"\n',
+                encoding="utf-8",
+            )
+            output = root / "published"
+            output.mkdir()
+            outside = root / "outside.txt"
+            outside.write_text("must not change", encoding="utf-8")
+            part = output / "linux-amd64.tar.gz.part"
+            try:
+                part.symlink_to(outside)
+            except OSError as error:
+                self.skipTest(f"symbolic links are unavailable: {error}")
+
+            publish_java.publish_folder(str(source), str(output), "linux-amd64")
+
+            manifest = json.loads((output / "linux-amd64.json").read_text(encoding="utf-8"))
+            archive = output / manifest["filename"]
+            self.assertFalse(archive.is_symlink())
+            self.assertTrue(archive.is_file())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "must not change")
 
 
 if __name__ == "__main__":
