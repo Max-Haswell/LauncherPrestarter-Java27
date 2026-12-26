@@ -8,39 +8,61 @@
 Keep the private key outside of `updates`: LaunchServer publishes everything there.
 """
 import argparse
+import os
 import pathlib
 import sys
 
-try:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-except ImportError:
-    sys.exit("Install the library first: pip install cryptography")
+
+def crypto():
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError:
+        sys.exit("Install the library first: pip install cryptography")
+    return serialization, Ed25519PrivateKey
 
 
 def public_hex(key):
+    serialization, _ = crypto()
     return key.public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw
     ).hex()
 
 
 def keygen(path):
-    if path.exists():
+    if path.is_symlink() or path.exists():
         sys.exit(f"{path} already exists, not overwriting it")
+    serialization, Ed25519PrivateKey = crypto()
     key = Ed25519PrivateKey.generate()
-    path.write_bytes(key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ))
+    # Exclusive creation also rejects a dangling symlink instead of following it.
+    with path.open("xb") as file:
+        file.write(key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ))
     path.chmod(0o600)
     print(f"Private key saved to {path}. Never share it.")
     print(f"Public key: {public_hex(key)}")
 
 
+def key_is_inside_folder(key_path, folder):
+    """Check both the path spelling and its resolved target, including symlinks."""
+    lexical_folder = pathlib.Path(os.path.abspath(folder))
+    resolved_folder = folder.resolve()
+    lexical_key = pathlib.Path(os.path.abspath(key_path))
+    resolved_key = key_path.resolve()
+    return any(
+        key == folder_path or folder_path in key.parents
+        for folder_path in (lexical_folder, resolved_folder)
+        for key in (lexical_key, resolved_key)
+    )
+
+
 def sign(key_path, folder):
-    if folder.resolve() in key_path.resolve().parents:
+    if key_is_inside_folder(key_path, folder):
         sys.exit("The private key is inside the published folder. Move it away first")
+    serialization, _ = crypto()
     key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
     manifests = sorted(folder.glob("*.json"))
     if not manifests:
