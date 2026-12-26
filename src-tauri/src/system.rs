@@ -94,8 +94,11 @@ pub fn lock_instance(store: &Path) -> Option<Option<File>> {
         .open(store.join(LOCK_FILE));
     match file {
         Ok(file) => match file.try_lock() {
+            Ok(()) => Some(Some(file)),
             Err(TryLockError::WouldBlock) => None,
-            _ => Some(Some(file)),
+            // An unknown lock error is not proof of ownership either. Follow the documented
+            // fail-open behavior without claiming that this file holds the instance lock.
+            Err(TryLockError::Error(_)) => Some(None),
         },
         Err(_) => Some(None),
     }
@@ -181,15 +184,21 @@ pub fn check_free_space(free: Option<u64>, needed: u64) -> Result<()> {
 }
 
 /// The Java home inside `updates/jre-27*` of a folder, e.g. `C:\Games\Haswell.Test`.
+/// Candidates are tried from newest to oldest: an incomplete newest folder must not hide an
+/// older runtime that can actually be started. The returned path is the real Java home, so the
+/// macOS `Contents/Home` layout is handled as well.
 pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
+    let updates = dir.join("updates");
     let mut names = Vec::new();
-    for entry in fs::read_dir(dir.join("updates")).ok()? {
-        names.push(entry.ok()?.file_name());
+    for entry in fs::read_dir(updates.as_path()).ok()?.flatten() {
+        names.push(entry.file_name());
     }
-    let home = dir.join("updates").join(java27_in(&names)?);
-    // The launcher is started with `javaw.exe` on Windows: a Java without it cannot be used.
-    let executable = home.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" });
-    executable.is_file().then_some(home)
+    for name in java27_candidates(&names).into_iter().rev() {
+        if let Some(home) = crate::runner::java_home_in(&updates.join(name)) {
+            return Some(home);
+        }
+    }
+    None
 }
 
 /// Java 27 that is already unpacked directly in the game store, including a complete runtime
@@ -197,8 +206,8 @@ pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
 /// by the Launcher as a server-managed Java update.
 pub fn find_existing_java_in_store(dir: &Path) -> Option<std::path::PathBuf> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(dir).ok()? {
-        let name = entry.ok()?.file_name();
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
         let lower = name.to_string_lossy().to_ascii_lowercase();
         let versioned = lower.starts_with("jre-27")
             && !lower.ends_with(".json")
@@ -211,13 +220,15 @@ pub fn find_existing_java_in_store(dir: &Path) -> Option<std::path::PathBuf> {
     }
     names.sort();
     for name in names.into_iter().rev() {
-        let home = dir.join(name);
-        let executable = crate::runner::java_executable_file(&home);
+        let root = dir.join(name);
+        let Some(home) = crate::runner::java_home_in(&root) else {
+            continue;
+        };
         let java27 = fs::read_to_string(home.join("release"))
             .ok()
             .and_then(|release| java_release_version(&release))
             .is_some_and(|version| version.split(['.', '+', '-', '_']).next() == Some("27"));
-        if executable.is_file() && java27 {
+        if java27 {
             return Some(home);
         }
     }
@@ -246,9 +257,9 @@ fn find_existing_java_at(store: &Path, executable: Option<&Path>, use_system: bo
     find_existing_java_in_store(executable).or_else(|| find_java_in(executable))
 }
 
-/// Newest `jre-27*` folder name.
-fn java27_in(names: &[OsString]) -> Option<OsString> {
-    names
+/// `jre-27*` folder names, ordered from oldest to newest.
+fn java27_candidates(names: &[OsString]) -> Vec<OsString> {
+    let mut candidates: Vec<OsString> = names
         .iter()
         .filter(|name| {
             let name = name.to_string_lossy().to_ascii_lowercase();
@@ -257,8 +268,16 @@ fn java27_in(names: &[OsString]) -> Option<OsString> {
                 && !name.ends_with(".part")
                 && !name.ends_with(".zip")
         })
-        .max()
         .cloned()
+        .collect();
+    candidates.sort();
+    candidates
+}
+
+/// Newest `jre-27*` folder name.
+#[cfg(test)]
+fn java27_in(names: &[OsString]) -> Option<OsString> {
+    java27_candidates(names).pop()
 }
 
 /// The installed launcher of this computer: its `javaw.exe` is running this prestarter, or it lies
@@ -585,6 +604,50 @@ mod tests {
             .collect();
         assert_eq!(java27_in(&names), Some(OsString::from("jre-27.0.1.1-winX64")));
         assert_eq!(java27_in(&[]), None);
+    }
+
+    #[test]
+    fn skips_an_incomplete_newest_java_folder() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-find-complete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let updates = root.join("updates");
+        let older = updates.join("jre-27.0.0.1-winX64");
+        let newer = updates.join("jre-27.0.2-winX64");
+        let older_java = crate::runner::java_executable_file(&older);
+        fs::create_dir_all(older_java.parent().unwrap()).unwrap();
+        fs::write(&older_java, b"java").unwrap();
+        fs::create_dir_all(&newer).unwrap();
+
+        assert_eq!(find_java_in(&root), Some(older));
+
+        let newer_java = crate::runner::java_executable_file(&newer);
+        fs::create_dir_all(newer_java.parent().unwrap()).unwrap();
+        fs::write(&newer_java, b"java").unwrap();
+        assert_eq!(find_java_in(&root), Some(newer));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_the_actual_home_in_macos_layouts() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-macos-discovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let updates_root = root.join("updates").join("jre-27.0.1.1-winX64");
+        let updates_home = updates_root.join("Contents").join("Home");
+        let updates_java = crate::runner::java_executable_file(&updates_home);
+        fs::create_dir_all(updates_java.parent().unwrap()).unwrap();
+        fs::write(&updates_java, b"java").unwrap();
+        fs::write(updates_home.join("release"), "JAVA_VERSION=\"27.0.1.1\"\n").unwrap();
+        assert_eq!(find_java_in(&root), Some(updates_home));
+
+        let store = root.join("store");
+        let legacy_root = store.join("jre-own-1234");
+        let legacy_home = legacy_root.join("Contents").join("Home");
+        let legacy_java = crate::runner::java_executable_file(&legacy_home);
+        fs::create_dir_all(legacy_java.parent().unwrap()).unwrap();
+        fs::write(&legacy_java, b"java").unwrap();
+        fs::write(legacy_home.join("release"), "JAVA_VERSION=\"27.0.1.1\"\n").unwrap();
+        assert_eq!(find_existing_java_in_store(&store), Some(legacy_home));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

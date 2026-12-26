@@ -41,6 +41,9 @@ def russian_description(sha: str, subject: str) -> str:
     if sha in RUSSIAN_DESCRIPTIONS:
         return RUSSIAN_DESCRIPTIONS[sha]
 
+    # Version commits are the release summary when feature commits use [skip ci].
+    # Do not expose the service wording in the player-facing table.
+    subject = re.sub(r"^Подготовить\s+v\d+\s*:\s*", "", subject, flags=re.IGNORECASE)
     match = re.match(
         r"^(feat|fix|chore|docs|refactor|test|build|ci|revert)(?:\([^)]*\))?!?:\s*(.+)$",
         subject,
@@ -144,7 +147,7 @@ def release_commits(target: str, previous_tag: str | None) -> list[tuple[str, st
     return commits
 
 
-def render_notes(target: str, previous_tag: str | None, repository: str, java_url: str) -> str:
+def render_notes(target: str, previous_tag: str | None, repository: str) -> str:
     commits = release_commits(target, previous_tag)
     lines = [
         "## Внесённые изменения",
@@ -173,8 +176,7 @@ def render_notes(target: str, previous_tag: str | None, repository: str, java_ur
             "3. Выполните `modules load Prestarter` и `build`.",
         ]
     )
-    if java_url:
-        lines.append(f"4. Java 27 должна быть доступна на сервере: {java_url}.")
+    # The Java server address is build configuration, not a player installation step.
     return "\n".join(lines) + "\n"
 
 
@@ -184,7 +186,6 @@ def main() -> None:
     parser.add_argument("--target", required=True, help="commit or ref being released")
     parser.add_argument("--previous-tag", help="previous release tag; detected automatically by default")
     parser.add_argument("--repository", default="", help="GitHub owner/repository; detected by default")
-    parser.add_argument("--java-url", default=os.environ.get("PRESTARTER_JAVA_URL", ""))
     args = parser.parse_args()
 
     previous_tag = args.previous_tag or previous_release_tag(args.target, args.tag)
@@ -192,7 +193,6 @@ def main() -> None:
         args.target,
         previous_tag,
         repository_name(args.repository),
-        args.java_url,
     )
     print(notes, end="")
 

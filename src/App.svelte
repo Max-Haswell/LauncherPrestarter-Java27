@@ -92,33 +92,68 @@
         }
     }
 
-    async function setupListeners() {
-        await listen<{ downloaded: number; total: number }>("download-progress", ({ payload }) => {
-            const seconds = (performance.now() - sample.time) / 1000;
-            if (seconds >= 0.5) {
-                speed = (payload.downloaded - sample.bytes) / seconds / 1_000_000;
-                sample = { time: performance.now(), bytes: payload.downloaded };
-            }
-            stage = "download";
-            percent = toPercent(payload.downloaded, payload.total);
-            downloaded = { done: payload.downloaded, total: payload.total, speed };
-        });
-        await listen<{ processed: number; total: number }>("extract-progress", ({ payload }) => {
-            stage = "extract";
-            percent = toPercent(payload.processed, payload.total);
-            downloaded = null;
-        });
-        await listen("running", () => {
-            stage = "launch";
-            percent = 100;
-            downloaded = null;
-        });
-        await listen<string>("error", ({ payload }) => (error = payload));
+    async function setupListeners(isDisposed: () => boolean): Promise<() => void> {
+        const unlisteners: Array<() => void> = [];
+        const cleanup = () => {
+            for (const unlisten of unlisteners.splice(0)) unlisten();
+        };
+        const add = async (listener: Promise<() => void>) => {
+            const unlisten = await listener;
+            // The component may be unmounted while Tauri is registering a listener.
+            if (isDisposed()) unlisten();
+            else unlisteners.push(unlisten);
+        };
+        try {
+            await add(listen<{ downloaded: number; total: number }>("download-progress", ({ payload }) => {
+                const seconds = (performance.now() - sample.time) / 1000;
+                if (seconds >= 0.5) {
+                    speed = (payload.downloaded - sample.bytes) / seconds / 1_000_000;
+                    sample = { time: performance.now(), bytes: payload.downloaded };
+                }
+                stage = "download";
+                percent = toPercent(payload.downloaded, payload.total);
+                downloaded = { done: payload.downloaded, total: payload.total, speed };
+            }));
+            await add(listen<{ processed: number; total: number }>("extract-progress", ({ payload }) => {
+                stage = "extract";
+                percent = toPercent(payload.processed, payload.total);
+                downloaded = null;
+            }));
+            await add(listen("running", () => {
+                stage = "launch";
+                percent = 100;
+                downloaded = null;
+            }));
+            await add(listen<string>("error", ({ payload }) => (error = payload)));
+            return cleanup;
+        } catch (e) {
+            cleanup();
+            throw e;
+        }
     }
 
     onMount(() => {
-        loadLanguage();
-        setupListeners().then(() => startDownload());
+        let disposed = false;
+        let disposeListeners: (() => void) | undefined;
+        const setup = async () => {
+            try {
+                await loadLanguage();
+                if (disposed) return;
+                disposeListeners = await setupListeners(() => disposed);
+                if (disposed) {
+                    disposeListeners();
+                    return;
+                }
+                await startDownload();
+            } catch (e) {
+                if (!disposed) error = String(e);
+            }
+        };
+        void setup();
+        return () => {
+            disposed = true;
+            disposeListeners?.();
+        };
     });
 </script>
 

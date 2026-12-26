@@ -214,6 +214,9 @@ fn real_download_file(
     keep: bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    if base_urls.is_empty() {
+        bail!("No server address");
+    }
     let attempts = ATTEMPTS.max(2 * base_urls.len() as u32);
     // Without `keep` the download starts from the beginning with a new empty file, whatever an
     // earlier run left behind.
@@ -346,5 +349,20 @@ mod tests {
         assert!(verify_signature(KEY, br#"{"version":"28"}"#, SIGNATURE).is_err());
         assert!(verify_signature(KEY, br#"{"version":"27"}"#, "00").is_err());
         assert!(verify_signature(KEY, br#"{"version":"27"}"#, "zz").is_err());
+    }
+
+    #[test]
+    fn empty_server_list_is_a_clear_error() {
+        let dest = std::env::temp_dir().join(format!("prestarter-test-empty-servers-{}.part", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+        let manifest = Manifest {
+            version: "27.0.1.1".into(),
+            filename: "jre.tar.gz".into(),
+            size: 0,
+            sha256: "0".repeat(64),
+        };
+        let error = real_download_file(&[], &manifest, &dest, true, &mut |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("No server address"), "{error}");
+        assert!(!dest.exists(), "an invalid request must not create an empty partial file");
     }
 }

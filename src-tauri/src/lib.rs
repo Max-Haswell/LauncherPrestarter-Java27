@@ -246,10 +246,10 @@ pub(crate) fn update_and_spawn(
                 .into_iter()
                 .chain(runner::our_java_folders(store))
                 .chain(system::find_java_in(store))
-                .filter(|java_home| runner::java_executable_file(java_home).is_file());
+                .filter_map(|java_home| runner::java_home_in(&java_home));
             if let Some(java_home) = existing.find(|java_home| system::same_java(java_home, manifest)) {
                 system::log(store, &format!("Using the existing Java in {}", java_home.display()));
-                return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
+                return launch_with_existing_java(store, &java_home, system.as_ref(), ours_failed, started, min_time, report);
             }
         }
     }
@@ -295,7 +295,7 @@ pub(crate) fn update_and_spawn(
         (Err(e), None, None) => {
             if let Some(java_home) = system::find_existing_java(store, use_system) {
                 system::log(store, &format!("Java cannot be installed ({e:#}). Trying the existing Java in {}", java_home.display()));
-                return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
+                return launch_with_existing_java(store, &java_home, None, ours_failed, started, min_time, report);
             }
             return Err(e);
         }
@@ -404,6 +404,7 @@ fn launch_with_system_java(
 fn launch_with_existing_java(
     store: &Path,
     java_home: &Path,
+    system: Option<&runner::LauncherJava>,
     ours_failed: bool,
     started: Instant,
     min_time: Duration,
@@ -413,9 +414,24 @@ fn launch_with_existing_java(
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
     let log = launcher_log(store);
     system::log(store, &format!("Starting with the existing Java in {}", java_home.display()));
-    runner::spawn_existing_launcher(java_home, None, &log, ours_failed)
-        .map(|_| ())
-        .map_err(|e| e.context(NOT_STARTED))
+    match runner::spawn_existing_launcher(java_home, None, &log, ours_failed) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            system::log(store, &format!("The launcher could not be started with the existing Java in {}: {e:#}", java_home.display()));
+            // This is deliberately a separate, read-only fallback. Only a launcher Java that
+            // the caller explicitly supplied may be tried next; the offline path passes `None`.
+            // Do not write the owned-Java failure marker or remove the existing runtime.
+            if let Some(system) = system {
+                system::log(store, &format!("{e:#}. Trying the Java in {}", system.java_home.display()));
+                if let Err(fallback) = launch_with_system_java(store, system, ours_failed, started, min_time, report) {
+                    system::log(store, &format!("The fallback also failed: {fallback:#}"));
+                } else {
+                    return Ok(());
+                }
+            }
+            Err(e.context(NOT_STARTED))
+        }
+    }
 }
 
 /// The window stays at least a few seconds so that the player can switch the language.

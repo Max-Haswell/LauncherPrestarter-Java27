@@ -35,6 +35,33 @@ pub fn java_executable_file(java_dir: &Path) -> PathBuf {
     java_dir.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" })
 }
 
+/// Find the actual Java home in an unpacked runtime. Most archives use the directory itself;
+/// macOS archives keep it in `Contents/Home` below that directory.
+pub fn java_home_in(dir: &Path) -> Option<PathBuf> {
+    [dir.to_path_buf(), dir.join("Contents").join("Home")]
+        .into_iter()
+        .find(|home| java_executable_file(home).is_file())
+}
+
+/// The archive/installation root for a Java home, including the macOS `Contents/Home` layout.
+pub fn java_root(java_home: &Path) -> &Path {
+    if java_home.file_name().is_some_and(|name| name == "Home")
+        && java_home.parent().and_then(Path::file_name).is_some_and(|name| name == "Contents")
+    {
+        java_home.parent().and_then(Path::parent).unwrap_or(java_home)
+    } else {
+        java_home
+    }
+}
+
+/// Whether either supported Java layout has a `bin` directory. This deliberately also
+/// recognizes an incomplete runtime: cleanup must not guess that it is safe to delete one.
+pub fn has_java_bin(dir: &Path) -> bool {
+    [dir.join("bin"), dir.join("Contents").join("Home").join("bin")]
+        .into_iter()
+        .any(|bin| bin.is_dir())
+}
+
 /// The current launcher output log. The previous output is rotated beside it in `logs`.
 pub fn launcher_log(store: &Path) -> PathBuf {
     crate::system::log_dir(store).join(LOG_FILE)
@@ -328,19 +355,13 @@ pub fn remove_java_in_use(store: &Path, java_home: &Path) {
         return;
     }
     // macOS archives keep the executable in Contents/Home; cleanup still names the Java root.
-    let java_root = if java_home.file_name().is_some_and(|name| name == "Home")
-        && java_home.parent().and_then(Path::file_name).is_some_and(|name| name == "Contents")
-    {
-        java_home.parent().and_then(Path::parent).unwrap_or(java_home)
-    } else {
-        java_home
-    };
+    let root = java_root(java_home);
     let ours = store.join("updates");
     // Only a Java folder of this prestarter, lying directly in `updates`, is ever removed.
-    if java_root.parent() != Some(ours.as_path()) {
+    if root.parent() != Some(ours.as_path()) {
         return;
     }
-    if !java_root.file_name().and_then(|name| name.to_str()).is_some_and(own_java_name) {
+    if !root.file_name().and_then(|name| name.to_str()).is_some_and(own_java_name) {
         return;
     }
     // The name alone is not proof of ownership: a launcher may have installed its own Java in
@@ -348,10 +369,10 @@ pub fn remove_java_in_use(store: &Path, java_home: &Path) {
     let Some(remembered) = crate::install::remembered(store) else {
         return;
     };
-    if remembered.java_home.as_path() != java_root {
+    if remembered.java_home.as_path() != root {
         return;
     }
-    if fs::remove_dir_all(java_root).is_ok() || !java_root.exists() {
+    if fs::remove_dir_all(root).is_ok() || !root.exists() {
         let _ = fs::remove_file(store.join(OUR_JAVA_FILE));
     }
 }
@@ -548,7 +569,7 @@ fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
 /// A complete runtime is still usable Java, even when its old name was `jre-own-*`.
 /// Do not mistake it for a disposable temporary copy and delete the only installed runtime.
 fn complete_java_copy(path: &Path) -> bool {
-    java_executable_file(path).is_file() && path.join("release").is_file()
+    java_home_in(path).is_some_and(|home| home.join("release").is_file())
 }
 
 /// Remove incomplete legacy temporary Java copies only when no running Java executable belongs

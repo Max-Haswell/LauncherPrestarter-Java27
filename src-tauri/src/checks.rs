@@ -718,6 +718,25 @@ fn reuses_matching_java_in_updates_even_with_a_build_suffix() {
 }
 
 #[test]
+fn failed_read_only_existing_java_uses_fallback_without_deleting_it() {
+    let s = Scene::new("existing-fallback");
+    let current = s.our_java("27.0.0.1");
+    let existing = s.stray_java("27.0.1.1");
+    let system_home = s.system_java("27.0.2");
+    // A damaged archive makes an attempted download visible. The existing Java is selected from
+    // updates first, then fails; the installed Java must be tried without adopting or deleting it.
+    s.offer("27.0.1.1", true);
+    s.the_java_of_ours_cannot_start();
+
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&s.program(&current)), "{}", s.command());
+    assert!(existing.join("bin").is_dir(), "the read-only runtime must survive");
+    assert!(system_home.join("bin").is_dir(), "the launcher Java must survive");
+    assert!(!s.store.join("prestarter-own-java-failed").exists(), "a foreign runtime is not adopted as ours");
+    assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
+}
+
+#[test]
 fn reuses_matching_java_in_updates_when_the_manifest_has_another_checksum() {
     let s = Scene::new("existing-updates-manifest-checksum");
     let home = s.our_java("27.0.1.1");

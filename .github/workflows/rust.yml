@@ -156,6 +156,7 @@ jobs:
           PRESTARTER_ALLOW_HTTP: '1'
           PRESTARTER_PUBLIC_KEY: ''
         run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py'
           yarn check:types
           yarn build
           cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --test-threads=1
@@ -183,7 +184,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prestarter-${{ matrix.name }}
-          if-no-files-found: warn
+          if-no-files-found: error
           path: |
             src-tauri/target/${{ matrix.target }}/release/Prestarter
             src-tauri/target/${{ matrix.target }}/release/Prestarter.exe
@@ -231,8 +232,7 @@ jobs:
         run: |
           python3 scripts/release-notes.py \
             --tag "$RELEASE_TAG" \
-            --target "$(git rev-parse HEAD)" \
-            --java-url "$PRESTARTER_JAVA_URL" > release-notes.md
+            --target "$(git rev-parse HEAD)" > release-notes.md
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4

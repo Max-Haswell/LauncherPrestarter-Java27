@@ -1,7 +1,7 @@
 use crate::{
     config::java_dir_suffix,
     download::{download_file, Manifest},
-    runner::java_executable_file,
+    runner::{has_java_bin, java_home_in, java_root},
     system::{check_free_space, free_space},
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -36,15 +36,10 @@ pub struct Installed {
 
 /// `updates/jre-<version without build number>-<platform>` inside the store.
 fn java_dir(store: &Path, manifest: &Manifest) -> PathBuf {
-    let version = manifest.version.split('+').next().unwrap_or_default();
+    // Both spellings occur in server manifests and Java release files. Build metadata does
+    // not identify a different installation directory.
+    let version = manifest.version.split(['+', '_']).next().unwrap_or_default();
     store.join("updates").join(format!("jre-{version}-{}", java_dir_suffix()))
-}
-
-/// macOS archives keep the Java home in `Contents/Home`.
-fn find_java_home(dir: &Path) -> Option<PathBuf> {
-    [dir.to_path_buf(), dir.join("Contents/Home")]
-        .into_iter()
-        .find(|home| java_executable_file(home).is_file())
 }
 
 /// The last successfully installed Java, if it is still usable.
@@ -57,9 +52,11 @@ pub fn installed(store: &Path) -> Option<Installed> {
     let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
     let manifest: Manifest = serde_json::from_str(&json).ok()?;
     manifest.validate().ok()?;
-    let java_home = find_java_home(&java_dir(store, &manifest))?;
-    // An installation that was never finished is no installation.
-    if java_home.join(UNFINISHED_FILE).exists() {
+    let root = java_dir(store, &manifest);
+    let java_home = java_home_in(&root)?;
+    // An installation that was never finished is no installation. Check both locations so
+    // interrupted installations made by older versions are still recognized on macOS.
+    if java_home.join(UNFINISHED_FILE).exists() || root.join(UNFINISHED_FILE).exists() {
         return None;
     }
     Some(Installed { manifest, java_home })
@@ -128,8 +125,10 @@ pub fn install(
             // A newer build replaces only Java that this prestarter installed itself. If the
             // old folder is still in use, removal fails and it is left for the next cleanup.
             if let Some(previous) = previous {
-                if previous.java_home != installed.java_home {
-                    let _ = fs::remove_dir_all(previous.java_home);
+                // Compare installation roots, not just `Contents/Home`: changing layouts must
+                // never cause the newly installed runtime to be removed as its predecessor.
+                if java_root(&previous.java_home) != java_root(&installed.java_home) {
+                    let _ = fs::remove_dir_all(java_root(&previous.java_home));
                 }
             }
             Ok(installed)
@@ -169,9 +168,9 @@ fn install_from(
     }
 
     let root = single_child_dir(&unpacked)?.unwrap_or(unpacked);
-    if find_java_home(&root).is_none() {
+    let Some(root_java_home) = java_home_in(&root) else {
         bail!("The downloaded archive does not contain a Java executable");
-    }
+    };
 
     let target = java_dir(store, manifest);
     // A directory with the right name is not automatically ours. In particular, a launcher
@@ -184,14 +183,16 @@ fn install_from(
             target.display()
         ));
     }
-    fs::write(root.join(UNFINISHED_FILE), b"")?;
+    // The marker belongs to the actual Java home. In a macOS archive that is Contents/Home,
+    // not the archive root; otherwise `installed` would never see an interrupted installation.
+    fs::write(root_java_home.join(UNFINISHED_FILE), b"")?;
     fs::create_dir_all(store.join("updates"))?;
     let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
     if replaced.exists() {
         // A stale replacement may contain a runtime moved by an older version. Only an empty
-        // temporary directory is safe to discard; never delete a Java layout blindly.
-        if replaced.join("bin").exists() {
-            return Err(anyhow!("Cannot use the replacement folder {}; it contains Java", replaced.display()));
+        // temporary directory is safe to discard; never delete a Java layout or unknown files.
+        if has_java_bin(&replaced) || !directory_is_empty(&replaced) {
+            return Err(anyhow!("Cannot use the replacement folder {}; it contains files or Java", replaced.display()));
         }
         remove_if_exists(&replaced)?;
     }
@@ -216,9 +217,13 @@ fn install_from(
         return Err(e).context(BUSY_MOVE);
     }
 
-    let java_home = find_java_home(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
-    // The last step: from here on this Java counts as installed.
+    let java_home = java_home_in(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
+    // The last step: from here on this Java counts as installed. Remove a legacy root marker
+    // too, since older versions wrote it beside Contents/Home instead of inside that folder.
     let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
+    if java_root(&java_home) != java_home.as_path() {
+        let _ = fs::remove_file(target.join(UNFINISHED_FILE));
+    }
     installed(store).ok_or_else(|| anyhow!("Java installation failed"))
 }
 
@@ -250,6 +255,10 @@ fn remove_if_exists(dir: &Path) -> io::Result<()> {
     }
 }
 
+fn directory_is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 fn single_child_dir(dir: &Path) -> io::Result<Option<PathBuf>> {
     let mut entries = fs::read_dir(dir)?;
     let (Some(first), None) = (entries.next(), entries.next()) else {
@@ -269,10 +278,12 @@ pub fn remove_temp_folders(store: &Path) {
         return;
     }
     for entry in entries_starting_with(store, TEMP_PREFIX) {
-        let _ = fs::remove_dir_all(entry);
+        if !has_java_bin(&entry) {
+            let _ = fs::remove_dir_all(entry);
+        }
     }
     for entry in entries_starting_with(store, REPLACED_PREFIX) {
-        if !entry.join("bin").exists() {
+        if !has_java_bin(&entry) && directory_is_empty(&entry) {
             let _ = fs::remove_dir_all(entry);
         }
     }
@@ -512,6 +523,34 @@ mod tests {
     }
 
     #[test]
+    fn preserves_macos_java_in_a_stale_replacement_folder() {
+        let (store, _alone) = temp_store("stale-replacement-macos");
+        let replaced = store.join(format!("{REPLACED_PREFIX}99"));
+        fs::create_dir_all(replaced.join("Contents").join("Home").join("bin")).unwrap();
+
+        remove_temp_folders(&store);
+        assert!(replaced.join("Contents").join("Home").join("bin").is_dir());
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_java_and_unknown_files_in_temporary_folders() {
+        let (store, _alone) = temp_store("cleanup-unknown");
+        let temporary_java = store.join(format!("{TEMP_PREFIX}100"));
+        fs::create_dir_all(temporary_java.join("Contents").join("Home").join("bin")).unwrap();
+        let unknown = store.join(format!("{REPLACED_PREFIX}100"));
+        fs::create_dir_all(&unknown).unwrap();
+        fs::write(unknown.join("keep-me"), b"unknown").unwrap();
+
+        remove_temp_folders(&store);
+        assert!(temporary_java.exists(), "a possible runtime in a temporary folder is preserved");
+        assert_eq!(fs::read(unknown.join("keep-me")).unwrap(), b"unknown");
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
     fn forgets_an_unfinished_download_when_asked() {
         let (store, _alone) = temp_store("fresh");
         let body = tar_gz(&java_path());
@@ -532,7 +571,7 @@ mod tests {
         let body = tar_gz(&java_path());
         let offered = manifest(&body);
         let target = java_dir(&store, &offered);
-        let executable = java_executable_file(&target);
+        let executable = crate::runner::java_executable_file(&target);
         fs::create_dir_all(executable.parent().unwrap()).unwrap();
         fs::write(&executable, b"not ours").unwrap();
         fs::write(target.join("keep-me"), b"launcher runtime").unwrap();
@@ -541,6 +580,26 @@ mod tests {
         assert_eq!(fs::read(&executable).unwrap(), b"not ours");
         assert_eq!(fs::read(target.join("keep-me")).unwrap(), b"launcher runtime");
         assert!(!store.join(CURRENT_FILE).exists(), "a stray runtime is not adopted as our installation");
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn installs_macos_layout_and_tracks_the_unfinished_marker_in_its_home() {
+        let (store, _alone) = temp_store("macos-layout");
+        let executable = if cfg!(windows) { "javaw.exe" } else { "java" };
+        let body = tar_gz(&format!("jre/Contents/Home/bin/{executable}"));
+        let offered = manifest(&body);
+        let result = run(&store, body, &offered).unwrap();
+        let root = java_dir(&store, &offered);
+
+        assert_eq!(result.java_home, root.join("Contents").join("Home"));
+        assert!(!result.java_home.join(UNFINISHED_FILE).exists());
+        assert!(!root.join(UNFINISHED_FILE).exists());
+        assert!(installed(&store).is_some());
+
+        fs::write(result.java_home.join(UNFINISHED_FILE), b"").unwrap();
+        assert!(installed(&store).is_none(), "an interrupted macOS installation is not usable");
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
     }
@@ -639,6 +698,19 @@ mod tests {
         assert!(!may_stay_in_use(&store, &store.join("updates").join("jre-27.0.0.1-winX64")), "not for our own Java");
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn build_suffix_spellings_have_the_same_java_directory() {
+        let store = Path::new("store");
+        let body = tar_gz(&java_path());
+        let mut plus = manifest(&body);
+        plus.version = "27.0.1.1+5".into();
+        let mut underscore = plus.clone();
+        underscore.version = "27.0.1.1_5".into();
+
+        assert_eq!(java_dir(store, &plus), java_dir(store, &underscore));
+        assert!(java_dir(store, &underscore).ends_with(format!("jre-27.0.1.1-{}", java_dir_suffix())));
     }
 
     #[test]

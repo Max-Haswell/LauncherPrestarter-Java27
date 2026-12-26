@@ -86,9 +86,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p out
+          set +e
           {
             npm install --global yarn && yarn install --frozen-lockfile && yarn check:types && node scripts/check-errors.mjs && yarn build
-            echo "exit=$?"
+            status=$?
+            echo "exit=$status"
+            exit "$status"
           } > out/frontend.txt 2>&1
 
       - name: Send the results
