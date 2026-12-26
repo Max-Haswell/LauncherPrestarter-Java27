@@ -718,6 +718,58 @@ fn reuses_matching_java_in_updates_even_with_a_build_suffix() {
 }
 
 #[test]
+fn reuses_matching_java_in_updates_when_the_manifest_has_another_checksum() {
+    let s = Scene::new("existing-updates-manifest-checksum");
+    let home = s.our_java("27.0.1.1");
+    let manifest_path = s.store.join("prestarter-java27.json");
+    let mut manifest: download::Manifest =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    // The server can publish the same Java version with a new archive checksum. The unpacked
+    // runtime is still the one requested by the player; a download would be a regression.
+    manifest.sha256 = "0".repeat(64);
+    fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+    s.offer("27.0.1.1", true);
+
+    s.start(false, false, false).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(home.join("bin").is_dir(), "the existing Java is not replaced");
+    assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
+    assert!(manifest_path.is_file(), "the existing manifest is not rewritten");
+}
+
+#[test]
+fn reuses_matching_java_in_updates_when_the_manifest_names_an_older_java() {
+    let s = Scene::new("existing-updates-manifest-older");
+    let old = s.our_java("27.0.0.1");
+    let home = s.stray_java("27.0.1.1");
+    // The manifest belongs to an older installation, but the requested runtime is already in
+    // updates. A damaged archive makes any attempted download visible instead of passing silently.
+    s.offer("27.0.1.1", true);
+
+    s.start(false, false, false).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(home.join("bin").is_dir(), "the existing Java is not replaced");
+    assert!(old.join("bin").is_dir(), "the older Java is not removed");
+    assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
+    let manifest: download::Manifest =
+        serde_json::from_str(&fs::read_to_string(s.store.join("prestarter-java27.json")).unwrap()).unwrap();
+    assert_eq!(manifest.version, "27.0.0.1", "the stray Java is not adopted");
+}
+
+#[test]
+fn installs_a_newer_server_java_instead_of_reusing_an_older_updates_java() {
+    let s = Scene::new("existing-updates-newer-server");
+    let _old = s.our_java("27.0.0.1");
+    s.offer("27.0.2", false);
+
+    s.start(false, false, false).unwrap();
+    let home = s.our_folder("27.0.2");
+    assert!(home.join("bin").is_dir(), "the newer server Java is installed");
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
+}
+
+#[test]
 fn does_not_use_legacy_java_instead_of_a_newer_server_update() {
     let s = Scene::new("existing-newer-server");
     let system_home = s.system_java("27.0.1.1");

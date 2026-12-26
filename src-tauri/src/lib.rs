@@ -231,14 +231,22 @@ pub(crate) fn update_and_spawn(
         None => fetch_manifest(&urls, &platform(), timeout, PUBLIC_KEY),
     };
 
-    // If the server offers a Java that is already unpacked, reuse that folder instead of
-    // downloading it again. Check every candidate: an older runtime beside `updates` must not
-    // hide a matching runtime inside `updates`. This is read-only and never invents ownership.
-    if current.is_none() && !reinstall {
-        if let Ok((manifest, _)) = &fetched {
+    // An exactly matching installation is handled below, where a failed start can still clean
+    // up an installation owned by this Prestarter. Otherwise, even if an old manifest exists,
+    // use an already unpacked runtime with the offered version instead of downloading a duplicate.
+    // Check the legacy candidate and every runtime in `updates`: this is read-only and never
+    // invents ownership for a Java that belongs to the launcher.
+    if let Ok((manifest, _)) = &fetched {
+        let current_is_offer = current.as_ref().is_some_and(|java| {
+            java.manifest.version == manifest.version
+                && java.manifest.sha256.eq_ignore_ascii_case(&manifest.sha256)
+        });
+        if !reinstall && !current_is_offer {
             let mut existing = system::find_existing_java_in_store(store)
                 .into_iter()
-                .chain(system::find_java_in(store));
+                .chain(runner::our_java_folders(store))
+                .chain(system::find_java_in(store))
+                .filter(|java_home| runner::java_executable_file(java_home).is_file());
             if let Some(java_home) = existing.find(|java_home| system::same_java(java_home, manifest)) {
                 system::log(store, &format!("Using the existing Java in {}", java_home.display()));
                 return launch_with_existing_java(store, &java_home, ours_failed, started, min_time, report);
