@@ -491,22 +491,22 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn tar_gz_with_escaping_symlink() -> Vec<u8> {
+    fn tar_gz_with_link(link_path: &str, target: &str, file_path: &str) -> Vec<u8> {
         let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
         let mut link = tar::Header::new_gnu();
         link.set_entry_type(tar::EntryType::Symlink);
         link.set_size(0);
         link.set_mode(0o777);
-        link.set_path("jre").unwrap();
-        link.set_link_name("../outside").unwrap();
+        link.set_path(link_path).unwrap();
+        link.set_link_name(target).unwrap();
         link.set_cksum();
         builder.append(&link, &b""[..]).unwrap();
 
         let mut file = tar::Header::new_gnu();
-        file.set_size(6);
+        file.set_size(4);
         file.set_mode(0o644);
         file.set_cksum();
-        builder.append_data(&mut file, "jre/pwned", &b"escaped"[..]).unwrap();
+        builder.append_data(&mut file, file_path, &b"java"[..]).unwrap();
         builder.into_inner().unwrap().finish().unwrap()
     }
 
@@ -783,7 +783,7 @@ mod tests {
         fs::create_dir_all(&destination).unwrap();
         fs::create_dir_all(&outside).unwrap();
         let archive = root.join("escape.tar.gz");
-        fs::write(&archive, tar_gz_with_escaping_symlink()).unwrap();
+        fs::write(&archive, tar_gz_with_link("jre", "../outside", "jre/pwned")).unwrap();
 
         let result = extract_tar_gz(&archive, &destination, &mut |_, _| {});
         let escaped = outside.join("pwned").exists();
@@ -792,6 +792,24 @@ mod tests {
 
         assert!(error.is_some(), "an escaping archive link must be rejected");
         assert!(!escaped, "an archive link must not write outside the extraction folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extraction_keeps_a_safe_internal_symlink() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-tar-safe-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let destination = root.join("unpacked");
+        fs::create_dir_all(&destination).unwrap();
+        let archive = root.join("safe.tar.gz");
+        fs::write(&archive, tar_gz_with_link("jre/link", "bin/java", "jre/bin/java")).unwrap();
+
+        let result = extract_tar_gz(&archive, &destination, &mut |_, _| {});
+        let linked_java = fs::read(destination.join("jre/link")).ok();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_ok(), "a safe internal link must remain supported: {result:?}");
+        assert_eq!(linked_java.as_deref(), Some(&b"java"[..]));
     }
 
     #[test]

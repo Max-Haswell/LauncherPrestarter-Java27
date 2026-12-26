@@ -78,16 +78,24 @@ def keygen(path):
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags, 0o600)
     try:
-        file = os.fdopen(fd, "wb")
+        try:
+            file = os.fdopen(fd, "wb")
+        except BaseException:
+            close_fd(fd)
+            raise
+        with file:
+            file.write(key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ))
     except BaseException:
-        close_fd(fd)
+        # O_EXCL guarantees that this is a newly created path, never a previous key.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
         raise
-    with file:
-        file.write(key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ))
     print(f"Private key saved to {path}. Never share it.")
     print(f"Public key: {public_hex(key)}")
 

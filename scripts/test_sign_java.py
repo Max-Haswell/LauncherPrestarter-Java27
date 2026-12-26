@@ -161,6 +161,7 @@ class SignJavaTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     sign_java.keygen(key)
             close.assert_called_once()
+            self.assertFalse(key.exists(), "an incomplete key must not block the next keygen")
 
     def test_keygen_sets_owner_only_permissions_at_creation(self):
         if os.name == "nt":
