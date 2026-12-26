@@ -21,23 +21,11 @@ RUSSIAN_DESCRIPTIONS = {
     ),
 }
 
-COMMIT_PREFIXES = {
-    "feat": "Новая возможность",
-    "fix": "Исправление",
-    "chore": "Технические изменения",
-    "docs": "Документация",
-    "refactor": "Рефакторинг",
-    "test": "Тесты",
-    "build": "Сборка",
-    "ci": "Настройки автоматизации",
-    "revert": "Откат",
-}
-
 CYRILLIC = re.compile(r"[А-Яа-яЁё]")
 
 
 def russian_description(sha: str, subject: str) -> str:
-    """Возвращает описание на русском, не допуская английского текста в релиз."""
+    """Возвращает описание на русском без служебного префикса коммита."""
     if sha in RUSSIAN_DESCRIPTIONS:
         return RUSSIAN_DESCRIPTIONS[sha]
 
@@ -57,10 +45,8 @@ def russian_description(sha: str, subject: str) -> str:
             f"Исправьте сообщение о коммите или добавьте перевод в RUSSIAN_DESCRIPTIONS: {subject}"
         )
 
-    if match:
-        prefix = COMMIT_PREFIXES[match.group(1).lower()]
-        return f"{prefix}: {description}"
-    return subject
+    # Conventional commit prefixes are service metadata, not part of the player-facing text.
+    return description
 
 
 def git_output(*args: str) -> str:

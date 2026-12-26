@@ -53,9 +53,10 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertNotIn("Java 27 должна быть доступна", notes)
         self.assertNotIn("https://", notes)
 
-    def test_conventional_commit_prefix_is_preserved(self):
+    def test_conventional_commit_prefix_is_not_player_facing(self):
         description = release_notes.russian_description("0" * 40, "fix: Исправить запуск Java")
-        self.assertEqual(description, "Исправление: Исправить запуск Java")
+        self.assertEqual(description, "Исправить запуск Java")
+        self.assertNotIn("Исправление:", description)
 
 
 if __name__ == "__main__":
