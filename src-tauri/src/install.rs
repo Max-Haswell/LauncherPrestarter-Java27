@@ -98,6 +98,9 @@ pub fn install(
     // Remember the previous installation before the new manifest is written. A stray Java
     // folder without this manifest is not ours and must never be removed here.
     let previous = installed(store);
+    // Keep the ownership record from before the new manifest is written. It is
+    // needed to distinguish our replaced directory from an unrelated stale one.
+    let owned_before = remembered(store);
     let archive = partial_file(store, manifest);
     if !allow_pending {
         // Never a file of this computer in the checks: only a folder of their own.
@@ -124,9 +127,10 @@ pub fn install(
             // Remove a replacement directory only when the pre-install manifest proves
             // that this Prestarter owned the runtime moved into it.
             let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
-            if previous
+            let target = java_dir(store, manifest);
+            if owned_before
                 .as_ref()
-                .is_some_and(|old| java_root(&old.java_home) == replaced.as_path())
+                .is_some_and(|old| old.java_home.as_path() == target.as_path())
             {
                 let _ = fs::remove_dir_all(replaced);
             }
