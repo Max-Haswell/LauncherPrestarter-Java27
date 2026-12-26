@@ -90,6 +90,30 @@ jobs:
             echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Inspect published v17 Windows metadata
+        if: github.event_name == 'workflow_dispatch' && inputs.ref == 'v17'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/v17-published"
+          gh release download v17 --pattern 'Prestarter*.exe' --dir "$RUNNER_TEMP/v17-published"
+          python3 - "$RUNNER_TEMP/v17-published" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          for path in sorted(Path(sys.argv[1]).glob("*.exe")):
+              data = path.read_bytes()
+              strings = [
+                  match.group().decode("utf-16le")
+                  for match in re.finditer(rb"(?:[\x20-\x7e]\x00){3,}", data)
+              ]
+              interesting = [
+                  value for value in strings
+                  if any(token in value for token in ("CompanyName", "Haswell", "gravitlauncher", "Gravita"))
+              ]
+              print(f"::error::{path.name}: {interesting}")
+          PY
+
   build:
     needs: prepare
     strategy:
