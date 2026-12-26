@@ -42,7 +42,8 @@ def russian_description(sha: str, subject: str) -> str:
         return RUSSIAN_DESCRIPTIONS[sha]
 
     # Version commits are the release summary when feature commits use [skip ci].
-    # Do not expose the service wording in the player-facing table.
+    # Do not expose service wording or CI markers in the player-facing table.
+    subject = re.sub(r"\s*\[skip ci\]\s*$", "", subject, flags=re.IGNORECASE)
     subject = re.sub(r"^Подготовить\s+v\d+\s*:\s*", "", subject, flags=re.IGNORECASE)
     match = re.match(
         r"^(feat|fix|chore|docs|refactor|test|build|ci|revert)(?:\([^)]*\))?!?:\s*(.+)$",
@@ -139,9 +140,13 @@ def release_commits(target: str, previous_tag: str | None) -> list[tuple[str, st
         if not line or "\x1f" not in line:
             continue
         sha, subject = line.split("\x1f", 1)
-        if "[skip ci]" in subject.casefold():
-            continue
+        # Only service version commits are omitted. Feature/fix commits often carry
+        # [skip ci] to avoid a release loop, but their changes still belong in notes.
         if re.match(r"^chore:\s*release\s+v\d+\b", subject, re.IGNORECASE):
+            continue
+        if "[skip ci]" in subject.casefold() and re.match(
+            r"^Подготовить\s+v\d+\s*:", subject, re.IGNORECASE
+        ):
             continue
         commits.append((sha, subject))
     return commits
