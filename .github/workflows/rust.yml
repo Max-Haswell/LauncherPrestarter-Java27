@@ -90,32 +90,6 @@ jobs:
             echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Inspect published v17 Windows metadata
-        if: github.event_name == 'workflow_dispatch' && inputs.ref == 'v17'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/v17-published"
-          echo "::error::Download started"
-          gh release download v17 --repo "$GITHUB_REPOSITORY" --pattern 'Prestarter*.exe' --dir "$RUNNER_TEMP/v17-published"
-          echo "::error::Download completed"
-          python3 - "$RUNNER_TEMP/v17-published" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
-          for path in sorted(Path(sys.argv[1]).glob("*.exe")):
-              data = path.read_bytes()
-              strings = [
-                  match.group().decode("utf-16le")
-                  for match in re.finditer(rb"(?:[\x20-\x7e]\x00){3,}", data)
-              ]
-              interesting = [
-                  value for value in strings
-                  if any(token in value for token in ("CompanyName", "Haswell", "gravitlauncher", "Gravita"))
-              ]
-              print(f"::error::{path.name}: {interesting}")
-          PY
-
   build:
     needs: prepare
     strategy:
@@ -202,30 +176,8 @@ jobs:
           PRESTARTER_PUBLIC_KEY: ''
         run: cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- --test-threads=1
 
-      - name: Clean Windows build artifacts
-        if: matrix.os == 'windows-latest'
-        run: cargo clean --manifest-path src-tauri/Cargo.toml
-
       - name: Build (tauri, target ${{ matrix.target }})
         run: yarn tauri build --target ${{ matrix.target }}
-
-      - name: Check Windows organization metadata
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          $path = "src-tauri/target/${{ matrix.target }}/release/Prestarter.exe"
-          if (-not (Test-Path $path)) {
-            throw "Windows executable not found: $path"
-          }
-          $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
-          Write-Output "::error::Configured publisher=[$($config.bundle.publisher)]; identifier=[$($config.identifier)]"
-          $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $path).Path)
-          $company = $versionInfo.CompanyName
-          Write-Output "Windows CompanyName: [$company]"
-          Write-Output "::error::Windows CompanyName=[$company]; path=$path"
-          if ($company -ne "Haswell.Tech") {
-            throw "Unexpected Windows CompanyName: [$company]"
-          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
