@@ -184,10 +184,14 @@ jobs:
         shell: pwsh
         run: |
           $path = "src-tauri/target/${{ matrix.target }}/release/Prestarter.exe"
-          $company = (Get-Item $path).VersionInfo.CompanyName
-          Write-Output "Windows CompanyName: $company"
+          if (-not (Test-Path $path)) {
+            throw "Windows executable not found: $path"
+          }
+          $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $path).Path)
+          $company = $versionInfo.CompanyName
+          Write-Output "Windows CompanyName: [$company]"
           if ($company -ne "Haswell.Tech") {
-            throw "Unexpected Windows CompanyName: $company"
+            throw "Unexpected Windows CompanyName: [$company]"
           }
 
       - name: Upload artifact
