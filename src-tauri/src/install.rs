@@ -789,10 +789,11 @@ mod tests {
         crate::system::pretend_free_space(None);
         crate::config::pretend_folder_of_its_own_end();
         let error = result.err().expect("the full disk must stop the install").to_string();
+        let partial_preserved = partial.exists();
         fs::remove_dir_all(&store).unwrap();
 
         assert!(error.contains("Not enough disk space"), "{error}");
-        assert!(partial.exists(), "the resumable download is preserved");
+        assert!(partial_preserved, "the resumable download is preserved");
     }
 
     #[test]
