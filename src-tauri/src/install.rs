@@ -220,24 +220,49 @@ fn install_from(
     }
 
     // Written last and atomically: only a complete installation is ever recorded.
+    // Keep the old manifest as well: a later error must not leave the new manifest naming a
+    // runtime which has already been rolled back.
+    let manifest_path = store.join(CURRENT_FILE);
+    let previous_manifest = fs::read(&manifest_path).ok();
     let pending = temp.join(CURRENT_FILE);
-    fs::write(&pending, serde_json::to_string_pretty(manifest)?)?;
-    if let Err(e) = fs::rename(pending, store.join(CURRENT_FILE)) {
-        // Do not leave a new runtime without its manifest while the old one is stranded in a
-        // replacement folder. Both are still ours to roll back; a failed rollback is harmless.
-        let _ = fs::remove_dir_all(&target);
-        let _ = fs::rename(&replaced, &target);
-        return Err(e).context(BUSY_MOVE);
-    }
+    let mut manifest_committed = false;
+    let committed = (|| -> Result<Installed> {
+        fs::write(&pending, serde_json::to_string_pretty(manifest)?)?;
+        fs::rename(&pending, &manifest_path)?;
+        manifest_committed = true;
 
-    let java_home = java_home_in(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
-    // The last step: from here on this Java counts as installed. Remove a legacy root marker
-    // too, since older versions wrote it beside Contents/Home instead of inside that folder.
-    let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
-    if java_root(&java_home) != java_home.as_path() {
-        let _ = fs::remove_file(target.join(UNFINISHED_FILE));
+        let java_home = java_home_in(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
+        // The last step: from here on this Java counts as installed. Remove a legacy root marker
+        // too, since older versions wrote it beside Contents/Home instead of inside that folder.
+        let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
+        if java_root(&java_home) != java_home.as_path() {
+            let _ = fs::remove_file(target.join(UNFINISHED_FILE));
+        }
+        installed(store).ok_or_else(|| anyhow!("Java installation failed"))
+    })();
+
+    match committed {
+        Ok(installed) => Ok(installed),
+        Err(error) => {
+            // Every error after moving the old runtime must roll back, not just a failed
+            // manifest rename. In particular, a full disk while writing the pending manifest
+            // must not strand the previous Java in `prestarter-replaced-*`.
+            let new_removed = fs::remove_dir_all(&target).is_ok() || !target.exists();
+            let old_restored = if replaced.exists() {
+                new_removed && (fs::rename(&replaced, &target).is_ok() || !replaced.exists())
+            } else {
+                new_removed
+            };
+            if manifest_committed && old_restored {
+                if let Some(previous) = previous_manifest {
+                    let _ = fs::write(&manifest_path, previous);
+                } else {
+                    let _ = fs::remove_file(&manifest_path);
+                }
+            }
+            Err(error).context(BUSY_MOVE)
+        }
     }
-    installed(store).ok_or_else(|| anyhow!("Java installation failed"))
 }
 
 /// Named after the checksum: another Java build never continues this file.
@@ -504,6 +529,46 @@ mod tests {
         assert!(store.join(folder).join("bin").is_dir());
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn failed_manifest_write_rolls_back_the_new_runtime() {
+        let (store, _alone) = temp_store("manifest-write-rollback");
+        let body = tar_gz(&java_path());
+        let mut old = manifest(&body);
+        old.version = "27.0.0.1".into();
+        run(&store, body.clone(), &old).unwrap();
+        let mut new = manifest(&body);
+        new.version = "27.0.1.1".into();
+        let new_target = java_dir(&store, &new);
+
+        // The extraction callback can create a directory at the pending manifest path.
+        // The real manifest write then fails after the new runtime has been moved into place.
+        let result = install(
+            &store,
+            &[&serve(body)],
+            &new,
+            true,
+            &mut |_, _| {},
+            &mut |_, _| {
+                for entry in fs::read_dir(&store).unwrap().flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+                        let pending = entry.path().join(CURRENT_FILE);
+                        if !pending.exists() {
+                            fs::create_dir(&pending).unwrap();
+                        }
+                    }
+                }
+            },
+        );
+        let kept = installed(&store);
+        let new_runtime_left = new_target.exists();
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&store).unwrap();
+
+        assert!(result.is_err(), "the pending manifest write must fail");
+        assert!(!new_runtime_left, "the unfinished new runtime must be rolled back");
+        assert_eq!(kept.expect("the previous installation must remain").manifest.version, old.version);
     }
 
     /// Drop the connection in the middle of the file, then serve the requested rest.
