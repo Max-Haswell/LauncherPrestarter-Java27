@@ -112,16 +112,25 @@ def sign(key_path, folder):
     if not manifests:
         sys.exit(f"No manifests (*.json) in {folder}")
     # A manifest link could read a private key or another file outside the published folder.
-    # Validate every input before writing any signature, so a bad later input cannot leave a
-    # partially refreshed set of signatures.
-    if any(manifest.is_symlink() for manifest in manifests):
-        sys.exit("Refusing to sign a manifest that is a symbolic link")
+    # Read and validate every input before writing any signature, so a bad later input cannot
+    # leave a partially refreshed set of signatures. Directories and special files are not
+    # manifests either; reading them could fail only after earlier signatures were written.
+    sources = []
+    for manifest in manifests:
+        if manifest.is_symlink() or not manifest.is_file():
+            sys.exit(f"Refusing to sign a manifest that is not a regular file: {manifest}")
+        try:
+            sources.append((manifest, manifest.read_bytes()))
+        except OSError as error:
+            sys.exit(f"Cannot read manifest {manifest}: {error}")
     serialization, _ = crypto()
     key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-    for manifest in manifests:
-        signature = key.sign(manifest.read_bytes()).hex()
+    # Finish all signing before the first write as well: a key failure must not leave a
+    # mixture of old and new signatures.
+    signed = [(manifest, key.sign(data).hex().encode("ascii")) for manifest, data in sources]
+    for manifest, signature in signed:
         # write_atomically replaces a stale `.sig` link itself instead of overwriting its target.
-        write_atomically(pathlib.Path(f"{manifest}.sig"), signature.encode("ascii"))
+        write_atomically(pathlib.Path(f"{manifest}.sig"), signature)
         print(f"Signed {manifest}")
 
 

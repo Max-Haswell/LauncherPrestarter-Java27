@@ -121,6 +121,23 @@ class SignJavaTests(unittest.TestCase):
             self.assertFalse((published / "windows.json.sig").exists())
             self.assertEqual(outside.read_bytes(), b"{}")
 
+    def test_invalid_later_manifest_does_not_leave_a_partial_signature_set(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            published = root / "published"
+            published.mkdir()
+            (published / "a.json").write_bytes(b"{}")
+            (published / "b.json").mkdir()
+            key = root / "private.key"
+            key.write_bytes(b"key")
+
+            with patch.object(sign_java, "crypto", side_effect=fake_crypto):
+                with self.assertRaises(SystemExit):
+                    sign_java.sign(key, published)
+
+            self.assertFalse((published / "a.json.sig").exists())
+            self.assertFalse((published / "b.json.sig").exists())
+
     def test_fdopen_failure_closes_the_signature_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

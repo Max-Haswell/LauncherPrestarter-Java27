@@ -490,6 +490,26 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    #[cfg(unix)]
+    fn tar_gz_with_escaping_symlink() -> Vec<u8> {
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        link.set_path("jre").unwrap();
+        link.set_link_name("../outside").unwrap();
+        link.set_cksum();
+        builder.append(&link, &b""[..]).unwrap();
+
+        let mut file = tar::Header::new_gnu();
+        file.set_size(6);
+        file.set_mode(0o644);
+        file.set_cksum();
+        builder.append_data(&mut file, "jre/pwned", &b"escaped"[..]).unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
     /// Serve the body once and return the base URL.
     fn serve(body: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -751,6 +771,27 @@ mod tests {
         assert_eq!(fs::read(stale.join("keep-me")).unwrap(), b"unknown");
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extraction_rejects_a_symlink_that_escapes_the_destination() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-tar-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let destination = root.join("unpacked");
+        let outside = root.join("outside");
+        fs::create_dir_all(&destination).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let archive = root.join("escape.tar.gz");
+        fs::write(&archive, tar_gz_with_escaping_symlink()).unwrap();
+
+        let result = extract_tar_gz(&archive, &destination, &mut |_, _| {});
+        let escaped = outside.join("pwned").exists();
+        let error = result.err().map(|error| error.to_string());
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(error.is_some(), "an escaping archive link must be rejected");
+        assert!(!escaped, "an archive link must not write outside the extraction folder");
     }
 
     #[test]
