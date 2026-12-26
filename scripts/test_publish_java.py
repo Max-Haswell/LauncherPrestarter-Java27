@@ -142,6 +142,89 @@ class PublishJavaTests(unittest.TestCase):
             self.assertFalse(part.is_symlink())
             self.assertFalse(part.exists())
 
+    def test_download_open_failure_closes_the_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            body = b"archive"
+            tag = "27.0.1.1"
+            platform = "linux-amd64"
+            asset_name = f"bellsoft-jre{tag}-{platform}-full.tar.gz"
+            release = {
+                "tag_name": tag,
+                "assets": [{
+                    "name": asset_name,
+                    "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                    "size": len(body),
+                    "browser_download_url": "https://example.test/java",
+                }],
+            }
+
+            class Output:
+                closed = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self.closed = True
+
+            output_file = Output()
+            with (
+                patch.object(publish_java.os, "fdopen", return_value=output_file),
+                patch.object(publish_java, "open_url", side_effect=RuntimeError("network down")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    publish_java.publish(release, platform, str(output))
+            self.assertTrue(output_file.closed)
+
+    def test_fdopen_failure_closes_the_atomic_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                patch.object(publish_java.os, "fdopen", side_effect=RuntimeError("fdopen failed")),
+                patch.object(publish_java.os, "close", wraps=publish_java.os.close) as close,
+            ):
+                with self.assertRaises(RuntimeError):
+                    publish_java.write_atomically(root / "out.json", b"data")
+            close.assert_called_once()
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_fchmod_failure_closes_and_removes_the_temporary_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                patch.object(publish_java.os, "fchmod", side_effect=RuntimeError("fchmod failed"), create=True),
+                patch.object(publish_java.os, "close", wraps=publish_java.os.close) as close,
+            ):
+                with self.assertRaises(RuntimeError):
+                    publish_java.temporary_output(root / "out.archive")
+            close.assert_called_once()
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_publish_fdopen_failure_closes_the_download_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            body = b"archive"
+            tag = "27.0.1.1"
+            platform = "linux-amd64"
+            release = {
+                "tag_name": tag,
+                "assets": [{
+                    "name": f"bellsoft-jre{tag}-{platform}-full.tar.gz",
+                    "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                    "size": len(body),
+                    "browser_download_url": "https://example.test/java",
+                }],
+            }
+            with (
+                patch.object(publish_java.os, "fdopen", side_effect=RuntimeError("fdopen failed")),
+                patch.object(publish_java.os, "close", wraps=publish_java.os.close) as close,
+            ):
+                with self.assertRaises(RuntimeError):
+                    publish_java.publish(release, platform, str(root))
+            close.assert_called_once()
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_folder_publish_does_not_follow_an_archive_part_symlink(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

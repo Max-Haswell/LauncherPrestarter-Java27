@@ -117,6 +117,25 @@ pub fn pretend_no_free_space(thread: std::thread::ThreadId) {
     *PRETEND_NO_FREE_SPACE_OF.lock().unwrap() = Some(thread);
 }
 
+#[cfg(test)]
+static PRETEND_FREE_SPACE_VALUE: std::sync::Mutex<Option<(std::thread::ThreadId, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// Override free space for one test thread, for example to reproduce a full disk.
+#[cfg(test)]
+pub fn pretend_free_space(value: Option<u64>) {
+    *PRETEND_FREE_SPACE_VALUE.lock().unwrap_or_else(|e| e.into_inner()) =
+        value.map(|value| (std::thread::current().id(), value));
+}
+
+#[cfg(test)]
+fn current_pretend_free_space() -> Option<u64> {
+    PRETEND_FREE_SPACE_VALUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .and_then(|(thread, free)| (thread == std::thread::current().id()).then_some(free))
+}
+
 /// Set by the checks: the texts a message box was asked to show. Never poisoned: a test that
 /// failed cannot make the next one fail as well.
 #[cfg(test)]
@@ -130,6 +149,10 @@ pub fn forget_boxes() {
 /// Free bytes available on the disk of an existing folder, if the system can tell.
 #[cfg(windows)]
 pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = current_pretend_free_space() {
+        return Some(free);
+    }
     // A test of a scene pretends that this cannot be told.
     #[cfg(test)]
     if crate::config::in_pretend() && !std::env::var_os("PRETEND_REAL_FREE_SPACE").is_some_and(|value| value == "1") {
@@ -171,6 +194,10 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 /// deterministic behavior: only the disk tests opt into a real `statvfs` call.
 #[cfg(unix)]
 pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = current_pretend_free_space() {
+        return Some(free);
+    }
     #[cfg(test)]
     if crate::config::in_pretend() && !std::env::var_os("PRETEND_REAL_FREE_SPACE").is_some_and(|value| value == "1") {
         return None;

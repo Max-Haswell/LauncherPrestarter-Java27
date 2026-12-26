@@ -429,7 +429,18 @@ fn launch_with_system_java(
         }
     }
     // If the Java of the launcher does not start the launcher either, try our installed Java.
-    let Some(java) = install::installed(store).or_else(|| install::remembered(store)) else {
+    // `remembered` deliberately stores the installation root for ownership checks. On macOS the
+    // executable is below `Contents/Home`, so derive the actual home before spawning it.
+    let Some(java) = install::installed(store).or_else(|| {
+        install::remembered(store).and_then(|remembered| {
+            crate::runner::java_home_in(&remembered.java_home).map(|java_home| {
+                install::Installed {
+                    manifest: remembered.manifest,
+                    java_home,
+                }
+            })
+        })
+    }) else {
         return Err(anyhow::anyhow!(NOT_STARTED));
     };
     system::log(store, &format!("Starting with the Java in {} and {}={}", java.java_home.display(), runner::ARG_OUR_JAVA_FAILED, "true"));

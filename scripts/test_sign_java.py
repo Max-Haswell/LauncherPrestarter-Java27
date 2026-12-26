@@ -121,6 +121,30 @@ class SignJavaTests(unittest.TestCase):
             self.assertFalse((published / "windows.json.sig").exists())
             self.assertEqual(outside.read_bytes(), b"{}")
 
+    def test_fdopen_failure_closes_the_signature_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                patch.object(sign_java.os, "fdopen", side_effect=RuntimeError("fdopen failed")),
+                patch.object(sign_java.os, "close", wraps=sign_java.os.close) as close,
+            ):
+                with self.assertRaises(RuntimeError):
+                    sign_java.write_atomically(root / "windows.json.sig", b"signature")
+            close.assert_called_once()
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_keygen_fdopen_failure_closes_the_key_descriptor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            key = Path(temporary) / "private.key"
+            with (
+                patch.object(sign_java, "crypto", side_effect=fake_crypto),
+                patch.object(sign_java.os, "fdopen", side_effect=RuntimeError("fdopen failed")),
+                patch.object(sign_java.os, "close", wraps=sign_java.os.close) as close,
+            ):
+                with self.assertRaises(RuntimeError):
+                    sign_java.keygen(key)
+            close.assert_called_once()
+
     def test_keygen_sets_owner_only_permissions_at_creation(self):
         if os.name == "nt":
             self.skipTest("Unix permission bits are not meaningful on Windows")

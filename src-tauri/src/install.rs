@@ -113,9 +113,11 @@ pub fn install(
         }
         let _ = fs::remove_file(&archive);
     }
-    // The archive and about three times as much for the unpacked files.
+    // The archive and about three times as much for the unpacked files. A partial file can
+    // pay for at most one archive: an oversized leftover must not reduce the extraction reserve.
     let downloaded = fs::metadata(&archive).map_or(0, |m| m.len());
-    let needed = manifest.size.saturating_mul(4).saturating_sub(downloaded);
+    let credit = downloaded.min(manifest.size);
+    let needed = manifest.size.saturating_mul(4).saturating_sub(credit);
     check_free_space(free_space(store), needed)?;
     // A PID can be reused after a crash. Never recursively delete a pre-existing
     // directory with that name: it may contain a runtime or another user's files.
@@ -764,6 +766,33 @@ mod tests {
         assert_eq!(java_archive_root(&store).unwrap(), Some(java_root));
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn oversized_partial_download_cannot_cancel_the_free_space_check() {
+        let (store, _alone) = temp_store("partial-space");
+        let body = tar_gz(&java_path());
+        let manifest = manifest(&body);
+        let partial = partial_file(&store, &manifest);
+        fs::create_dir_all(&store).unwrap();
+        fs::write(&partial, vec![0; manifest.size as usize * 4 + 1]).unwrap();
+        crate::system::pretend_free_space(Some(manifest.size * 3 - 1));
+
+        let result = install(
+            &store,
+            &["http://127.0.0.1:1"],
+            &manifest,
+            true,
+            &mut |_, _| {},
+            &mut |_, _| {},
+        );
+        crate::system::pretend_free_space(None);
+        crate::config::pretend_folder_of_its_own_end();
+        let error = result.err().expect("the full disk must stop the install").to_string();
+        fs::remove_dir_all(&store).unwrap();
+
+        assert!(error.contains("Not enough disk space"), "{error}");
+        assert!(partial.exists(), "the resumable download is preserved");
     }
 
     #[test]

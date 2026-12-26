@@ -30,6 +30,14 @@ def public_hex(key):
     ).hex()
 
 
+def close_fd(fd):
+    """Best-effort close while handling another exception."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def write_atomically(path, data):
     """Replace path without following a pre-existing symbolic link."""
     path = pathlib.Path(path)
@@ -37,12 +45,17 @@ def write_atomically(path, data):
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
     try:
-        # Signatures are published files, not private keys. Set the mode while fd is open.
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o644)
-        else:
-            os.chmod(temporary, 0o644)
-        with os.fdopen(fd, "wb") as file:
+        try:
+            # Signatures are published files, not private keys. Set the mode while fd is open.
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o644)
+            else:
+                os.chmod(temporary, 0o644)
+            file = os.fdopen(fd, "wb")
+        except BaseException:
+            close_fd(fd)
+            raise
+        with file:
             file.write(data)
         os.replace(temporary, path)
     except BaseException:
@@ -64,7 +77,12 @@ def keygen(path):
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags, 0o600)
-    with os.fdopen(fd, "wb") as file:
+    try:
+        file = os.fdopen(fd, "wb")
+    except BaseException:
+        close_fd(fd)
+        raise
+    with file:
         file.write(key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,

@@ -298,6 +298,7 @@ impl SceneHolder {
 
     /// Ends what is pretended for this scene, in the thread that plays it.
     fn end_pretending(&self) {
+        system::pretend_free_space(None);
         config::pretend_end();
     }
 }
@@ -758,6 +759,40 @@ fn uses_a_complete_legacy_java_copy_without_downloading_again() {
     assert!(home.join("bin").is_dir(), "the existing Java is not removed");
     assert!(!s.store.join("prestarter-java27.json").exists(), "no ownership manifest is invented");
     assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
+}
+
+#[test]
+fn fallback_to_remembered_macos_java_uses_its_actual_home() {
+    let s = Scene::new("remembered-macos-fallback");
+    let system_home = s.system_java("27.0.0.1");
+    let root = s.our_folder("27.0.1.1");
+    let home = root.join("Contents").join("Home");
+    let executable = crate::runner::java_executable_file(&home);
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::write(&executable, b"java").unwrap();
+    fs::write(home.join("release"), "JAVA_VERSION=\"27.0.1.1\"\n").unwrap();
+    // `installed` rejects this interrupted installation, while `remembered` still knows its
+    // manifest and root. The fallback must find Contents/Home rather than root/bin.
+    fs::write(home.join("prestarter-unfinished"), b"").unwrap();
+    let manifest = download::Manifest {
+        version: "27.0.1.1".into(),
+        filename: "jre-27.0.1.1.tar.gz".into(),
+        size: 1,
+        sha256: "0".repeat(64),
+    };
+    fs::write(
+        s.store.join(install::CURRENT_FILE),
+        serde_json::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+    s.the_java_of_ours_cannot_start();
+
+    // The system Java fails first. The remembered owned runtime must then be launched from
+    // Contents/Home/bin, not from the installation root's nonexistent bin directory.
+    s.start(false, false, true).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(s.command().contains("Contents"), "{}", s.command());
+    assert!(!s.command().starts_with(&system_home), "{}", s.command());
 }
 
 #[test]

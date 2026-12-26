@@ -64,6 +64,14 @@ def find_release(version):
     return release
 
 
+def close_fd(fd):
+    """Best-effort close while handling another exception."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def temporary_output(path):
     """Create a fresh regular file beside path, never following an old `.part` link.
 
@@ -79,10 +87,18 @@ def temporary_output(path):
     directory = os.path.dirname(path) or "."
     prefix = "." + os.path.basename(path) + "."
     fd, temporary = tempfile.mkstemp(prefix=prefix, suffix=".part", dir=directory)
-    if hasattr(os, "fchmod"):
-        os.fchmod(fd, 0o644)
-    else:
-        os.chmod(temporary, 0o644)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o644)
+        else:
+            os.chmod(temporary, 0o644)
+    except BaseException:
+        close_fd(fd)
+        try:
+            remove_if_exists(temporary)
+        except OSError:
+            pass
+        raise
     return fd, temporary
 
 
@@ -96,7 +112,12 @@ def remove_if_exists(path):
 def write_atomically(path, data):
     fd, temporary = temporary_output(path)
     try:
-        with os.fdopen(fd, "wb") as file:
+        try:
+            file = os.fdopen(fd, "wb")
+        except BaseException:
+            close_fd(fd)
+            raise
+        with file:
             file.write(data)
         os.replace(temporary, path)
     except BaseException:
@@ -122,7 +143,13 @@ def publish(release, platform, output):
     print(f"Downloading {asset_name}")
     fd, temporary = temporary_output(path)
     try:
-        with open_url(asset["browser_download_url"]) as response, os.fdopen(fd, "wb") as file:
+        try:
+            file = os.fdopen(fd, "wb")
+        except BaseException:
+            close_fd(fd)
+            raise
+        # Open the output first so a network failure also closes its descriptor.
+        with file, open_url(asset["browser_download_url"]) as response:
             while chunk := response.read(1024 * 1024):
                 file.write(chunk)
                 digest.update(chunk)
@@ -242,10 +269,14 @@ def publish_folder(folder, output, platform=None):
 
     os.makedirs(output, exist_ok=True)
     extension = PLATFORMS[platform]
-    fd, temporary = temporary_output(os.path.join(output, f"{platform}.{extension}"))
-    os.close(fd)
     print(f"Packing {folder} for {platform}, this takes a while")
+    fd, temporary = temporary_output(os.path.join(output, f"{platform}.{extension}"))
     try:
+        try:
+            os.close(fd)
+        except BaseException:
+            close_fd(fd)
+            raise
         make_archive(folder, temporary, extension)
 
         digest = hashlib.sha256()
