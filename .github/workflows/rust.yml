@@ -179,6 +179,17 @@ jobs:
       - name: Build (tauri, target ${{ matrix.target }})
         run: yarn tauri build --target ${{ matrix.target }}
 
+      - name: Check Windows organization metadata
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $path = "src-tauri/target/${{ matrix.target }}/release/Prestarter.exe"
+          $company = (Get-Item $path).VersionInfo.CompanyName
+          Write-Output "Windows CompanyName: $company"
+          if ($company -ne "Haswell.Tech") {
+            throw "Unexpected Windows CompanyName: $company"
+          }
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
