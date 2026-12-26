@@ -334,7 +334,12 @@ pub(crate) fn update_and_spawn(
     // the Java of an installed launcher is the way out.
     let system = system::find_launcher_java(store).filter(|_| use_system);
     match spawn_launcher(&java.java_home, system.as_ref(), &log, ours_failed) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            // A newly installed runtime has now started successfully. Do not let an old
+            // failure marker make the next start distrust this working installation.
+            clear_failure(store);
+            Ok(())
+        }
         Err(e) => {
             system::log(store, &format!("The launcher could not be started with the Java in {}: {e:#}", java.java_home.display()));
             remember_failure(store, &java);
@@ -379,6 +384,16 @@ fn remember_failure(store: &Path, java: &install::Installed) {
         let _ = std::fs::write(store.join(install::CURRENT_FILE), json);
     }
     let _ = std::fs::write(store.join(FAILED_FILE), &java.manifest.sha256);
+}
+
+/// Forget a failure only after this Prestarter's own Java has started successfully.
+/// Foreign/read-only runtimes never get a failure marker written for them.
+fn clear_failure(store: &Path) {
+    #[cfg(test)]
+    if !config::may_touch(store) {
+        return;
+    }
+    let _ = std::fs::remove_file(store.join(FAILED_FILE));
 }
 
 /// Start the launcher with the Java of the launcher installed on this computer.

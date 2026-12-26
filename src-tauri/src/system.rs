@@ -252,7 +252,7 @@ pub fn find_existing_java_in_store(dir: &Path) -> Option<std::path::PathBuf> {
             names.push(name);
         }
     }
-    names.sort();
+    names.sort_by(|left, right| natural_cmp(&left.to_string_lossy(), &right.to_string_lossy()));
     for name in names.into_iter().rev() {
         let root = dir.join(name);
         let Some(home) = crate::runner::java_home_in(&root) else {
@@ -291,6 +291,45 @@ fn find_existing_java_at(store: &Path, executable: Option<&Path>, use_system: bo
     find_existing_java_in_store(executable).or_else(|| find_java_in(executable))
 }
 
+/// Compare names naturally: numeric runs are versions or PIDs, not strings.
+/// Thus `27.0.10` is newer than `27.0.2`, and legacy copy 10 is newer than copy 9.
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        if left[i].is_ascii_digit() && right[j].is_ascii_digit() {
+            let left_start = i;
+            let right_start = j;
+            while i < left.len() && left[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < right.len() && right[j].is_ascii_digit() {
+                j += 1;
+            }
+            let left_number: String = left[left_start..i].iter().collect();
+            let right_number: String = right[right_start..j].iter().collect();
+            let left_significant = left_number.trim_start_matches('0');
+            let right_significant = right_number.trim_start_matches('0');
+            let ordering = left_significant
+                .len()
+                .cmp(&right_significant.len())
+                .then_with(|| left_significant.cmp(right_significant));
+            if ordering.is_ne() {
+                return ordering;
+            }
+            continue;
+        }
+        let ordering = left[i].cmp(&right[j]);
+        if ordering.is_ne() {
+            return ordering;
+        }
+        i += 1;
+        j += 1;
+    }
+    left.len().cmp(&right.len())
+}
+
 /// `jre-27*` folder names, ordered from oldest to newest.
 fn java27_candidates(names: &[OsString]) -> Vec<OsString> {
     let mut candidates: Vec<OsString> = names
@@ -304,7 +343,7 @@ fn java27_candidates(names: &[OsString]) -> Vec<OsString> {
         })
         .cloned()
         .collect();
-    candidates.sort();
+    candidates.sort_by(|left, right| natural_cmp(&left.to_string_lossy(), &right.to_string_lossy()));
     candidates
 }
 
@@ -667,6 +706,30 @@ mod tests {
             .collect();
         assert_eq!(java27_in(&names), Some(OsString::from("jre-27.0.1.1-winX64")));
         assert_eq!(java27_in(&[]), None);
+    }
+
+    #[test]
+    fn orders_java_versions_and_legacy_copies_numerically() {
+        let names: Vec<OsString> = ["jre-27.0.2-winX64", "jre-27.0.10-winX64", "jre-27.0.1-winX64"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(java27_in(&names), Some(OsString::from("jre-27.0.10-winX64")));
+        assert!(natural_cmp("jre-own-10", "jre-own-9").is_gt());
+        assert!(natural_cmp("jre-27.0.10-winX64", "jre-27.0.2-winX64").is_gt());
+    }
+
+    #[test]
+    fn finds_the_numerically_newest_complete_java() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-find-numeric-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for version in ["27.0.2", "27.0.10"] {
+            let java = crate::runner::java_executable_file(&root.join("updates").join(format!("jre-{version}-winX64")));
+            fs::create_dir_all(java.parent().unwrap()).unwrap();
+            fs::write(java, b"java").unwrap();
+        }
+        assert!(find_java_in(&root).is_some_and(|home| home.ends_with("jre-27.0.10-winX64")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

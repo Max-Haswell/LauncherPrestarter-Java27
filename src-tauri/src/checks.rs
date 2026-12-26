@@ -659,7 +659,22 @@ fn a_failed_java_is_never_used_again_and_the_java_of_the_launcher_is_the_way_out
     assert!(s.command().starts_with(&system_home), "{}", s.command());
     assert!(s.command().contains("-Dprestarter.ownJavaFailed=true"), "{}", s.command());
     assert!(ours.join("bin").is_dir());
+    assert!(s.store.join("prestarter-own-java-failed").is_file(), "the fallback must keep the repair request");
     assert!(s.prestarter_log().contains("Trying the Java in"), "{}", s.prestarter_log());
+}
+
+#[test]
+fn successful_reinstall_forgets_the_previous_failure() {
+    let s = Scene::new("reinstall-after-failure");
+    let home = s.failed_java_of_ours("27.0.1.1");
+    s.offer("27.0.1.1", false);
+
+    // There is no system fallback here: the failed owned runtime is downloaded again and
+    // this time it starts. The old marker must not make the next start distrust it.
+    s.start(false, false, false).unwrap();
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(s.command().contains("-Dprestarter.ownJavaFailed=true"), "{}", s.command());
+    assert!(!s.store.join("prestarter-own-java-failed").exists(), "a successful owned start clears the stale marker");
 }
 
 #[test]

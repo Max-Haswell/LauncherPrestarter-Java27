@@ -250,6 +250,12 @@ fn real_download_file(
     };
     let mut attempt = 1;
     loop {
+        // `keep = false` means a genuinely fresh download, including every retry.
+        // Otherwise the second attempt would silently resume the partial file left by
+        // the first one, despite the player having asked to start over.
+        if !keep && attempt > 1 {
+            restart(&mut file)?;
+        }
         let base_url = base_urls[(attempt as usize - 1) % base_urls.len()];
         let url = format!("{base_url}/{}", manifest.filename);
         match download_attempt(&url, manifest, &mut file, progress) {
@@ -396,5 +402,58 @@ mod tests {
         let error = real_download_file(&[], &manifest, &dest, true, &mut |_, _| {}).unwrap_err();
         assert!(error.to_string().contains("No server address"), "{error}");
         assert!(!dest.exists(), "an invalid request must not create an empty partial file");
+    }
+
+    #[test]
+    fn fresh_download_starts_over_instead_of_resuming_a_retry() {
+        use std::{
+            io::{Read as _, Write as _},
+            net::TcpListener,
+            sync::{Arc, Mutex},
+            thread,
+        };
+
+        let body = b"0123456789".to_vec();
+        let expected = body.clone();
+        let manifest = Manifest {
+            version: "27.0.1.1".into(),
+            filename: "jre.tar.gz".into(),
+            size: body.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&body)),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = requests.clone();
+        let server = thread::spawn(move || {
+            for first in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let count = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..count]).to_ascii_lowercase();
+                server_requests.lock().unwrap().push(request);
+                let part = if first { &body[..body.len() / 2] } else { &body[..] };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    part.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(part).unwrap();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("prestarter-test-fresh-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("java.part");
+        let result = real_download_file(&[url.as_str()], &manifest, &dest, false, &mut |_, _| {});
+        server.join().unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), expected);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "the interrupted attempt must be retried: {requests:?}");
+        assert!(!requests[1].contains("range:"), "a fresh download must not send a Range header: {}", requests[1]);
+        drop(requests);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

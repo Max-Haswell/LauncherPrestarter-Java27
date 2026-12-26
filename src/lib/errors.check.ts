@@ -51,11 +51,15 @@ for (const message of [
     }
 }
 report("Checksum mismatch: the downloaded Java archive is damaged", "damaged", /с ошибкой|correctly/, true);
-report("Download is incomplete: 5 of 9 bytes", "interrupted", /оборвалась|lost/, false);
+report("Download is incomplete: 5 of 9 bytes", "interrupted", /оборвалась|lost/, true);
 report("No launcher inside this file.", "empty", /нет лаунчера|no launcher/, false);
 report("Something else", "other", /пришлите ошибку|send this error/, true);
 
-if (!canStartOver("Cannot start x") || canStartOver("Request failed: x")) {
+if (
+    !canStartOver("Cannot start x") ||
+    !canStartOver("Download is incomplete: 5 of 9 bytes") ||
+    canStartOver("Request failed: x")
+) {
     throw new Error("Wrong decision about starting the download over");
 }
 if (localize("Cannot start C:\\x\\javaw.exe: Access is denied. (os error 5)", "ru") !== "Cannot start C:\\x\\javaw.exe: Отказано в доступе. (os error 5)" ||

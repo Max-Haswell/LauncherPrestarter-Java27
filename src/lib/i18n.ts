@@ -67,14 +67,14 @@ export function errorKind(message: string): ErrorKind {
     return kinds.find(([text]) => message.includes(text))?.[1] ?? "other";
 }
 
-/** Downloading Java again can only help with problems of Java itself. */
+/** Downloading Java again can help with damaged or interrupted downloads and Java itself. */
 export function canReinstall(message: string) {
-    return ["damaged", "locked", "nostart", "other"].includes(errorKind(message));
+    return ["damaged", "interrupted", "locked", "nostart", "other"].includes(errorKind(message));
 }
 
 /** An unfinished download may be the reason of the error: offer to start it from the beginning. */
 export function canStartOver(message: string) {
-    return ["damaged", "locked", "nostart", "other"].includes(errorKind(message));
+    return ["damaged", "interrupted", "locked", "nostart", "other"].includes(errorKind(message));
 }
 
 /** Plain explanations for the player; the technical text is shown below them. */
