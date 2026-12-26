@@ -221,6 +221,22 @@ pub fn check_free_space(free: Option<u64>, needed: u64) -> Result<()> {
 /// Candidates are tried from newest to oldest: an incomplete newest folder must not hide an
 /// older runtime that can actually be started. The returned path is the real Java home, so the
 /// macOS `Contents/Home` layout is handled as well.
+fn compatible_java_release(home: &Path) -> bool {
+    // Older launchers and hand-copied runtimes do not always have a release file. Keep those
+    // discoverable, but never select a runtime whose own metadata explicitly names another
+    // Java major just because its directory is named `jre-27…`.
+    match fs::read_to_string(home.join("release")) {
+        Ok(release) => java_release_version(&release).is_some_and(|version| {
+            version
+                .split(['.', '+', '-', '_'])
+                .next()
+                .and_then(|part| part.parse::<u32>().ok())
+                == Some(crate::config::JAVA_FEATURE_VERSION)
+        }),
+        Err(_) => true,
+    }
+}
+
 pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
     let updates = dir.join("updates");
     let mut names = Vec::new();
@@ -228,7 +244,9 @@ pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
         names.push(entry.file_name());
     }
     for name in java27_candidates(&names).into_iter().rev() {
-        if let Some(home) = crate::runner::java_home_in(&updates.join(name)) {
+        if let Some(home) = crate::runner::java_home_in(&updates.join(name))
+            .filter(|home| compatible_java_release(home))
+        {
             return Some(home);
         }
     }
@@ -729,6 +747,24 @@ mod tests {
             fs::write(java, b"java").unwrap();
         }
         assert!(find_java_in(&root).is_some_and(|home| home.ends_with("jre-27.0.10-winX64")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skips_a_jre27_folder_whose_release_is_another_java() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-wrong-release-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let older = root.join("updates").join("jre-27.0.1-winX64");
+        let newer = root.join("updates").join("jre-27.0.2-winX64");
+        for home in [&older, &newer] {
+            let executable = crate::runner::java_executable_file(home);
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(executable, b"java").unwrap();
+        }
+        fs::write(older.join("release"), "JAVA_VERSION=\"27.0.1\"\n").unwrap();
+        fs::write(newer.join("release"), "JAVA_VERSION=\"28.0.1\"\n").unwrap();
+
+        assert_eq!(find_java_in(&root), Some(older));
         fs::remove_dir_all(root).unwrap();
     }
 

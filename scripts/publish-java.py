@@ -127,8 +127,38 @@ def folder_platform(properties):
     return platform
 
 
+def validate_source_tree(folder, extension):
+    """Reject links that could publish data outside the selected Java folder.
+
+    ZIP files are written as regular files by this project, so a symlink would silently copy
+    its target (including a target outside `folder`). Tar keeps links, but an absolute or
+    escaping link is not portable to the extraction directory. Internal relative tar links
+    remain supported for normal Java layouts.
+    """
+    root = os.path.realpath(folder)
+    for directory, dirs, files in os.walk(folder, followlinks=False):
+        for name in dirs + files:
+            path = os.path.join(directory, name)
+            if not os.path.islink(path):
+                continue
+            if extension == "zip":
+                raise ValueError(f"Symbolic links are not supported in ZIP archives: {path}")
+            if os.path.isabs(os.readlink(path)):
+                raise ValueError(f"Absolute symbolic links are not supported: {path}")
+            target = os.path.realpath(path)
+            try:
+                inside = os.path.commonpath([root, target]) == root
+            except ValueError:
+                inside = False
+            if not inside:
+                raise ValueError(f"Symbolic link points outside the Java folder: {path} -> {target}")
+
+
 def make_archive(folder, path, extension):
     """Pack the folder under a single `jre/` directory. Unchanged files give identical archives."""
+    if extension not in ("zip", "tar.gz"):
+        raise ValueError(f"Unsupported archive extension: {extension}")
+    validate_source_tree(folder, extension)
     if extension == "zip":
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for root, dirs, files in os.walk(folder):
@@ -170,7 +200,10 @@ def publish_folder(folder, output, platform=None):
     extension = PLATFORMS[platform]
     temporary = os.path.join(output, f"{platform}.{extension}.part")
     print(f"Packing {folder} for {platform}, this takes a while")
-    make_archive(folder, temporary, extension)
+    try:
+        make_archive(folder, temporary, extension)
+    except ValueError as error:
+        sys.exit(str(error))
 
     digest = hashlib.sha256()
     with open(temporary, "rb") as file:

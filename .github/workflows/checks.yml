@@ -95,7 +95,8 @@ jobs:
           } > out/frontend.txt 2>&1
 
       - name: Send the results
-        if: always()
+        # Successful checks must not leave a new issue for every run.
+        if: always() && failure()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

@@ -699,6 +699,27 @@ fn read_only_success_keeps_the_failure_of_a_different_owned_java() {
 }
 
 #[test]
+fn failed_owned_runtime_from_read_only_reuse_is_repaired() {
+    let s = Scene::new("owned-existing-failure");
+    let home = s.our_java("27.0.1.1");
+    let manifest_path = s.store.join("prestarter-java27.json");
+    let mut manifest: download::Manifest =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    // Make the server offer look different from the manifest so that discovery chooses the
+    // existing runtime through the read-only reuse branch instead of the normal install branch.
+    manifest.sha256 = "0".repeat(64);
+    fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+    s.offer("27.0.1.1", true);
+    s.the_java_of_ours_cannot_start();
+
+    let error = s.start(false, false, false).unwrap_err();
+    assert!(error.contains("Cannot start"), "{error}");
+    assert!(s.store.join("prestarter-own-java-failed").is_file(), "the owned failure must be remembered");
+    assert!(!home.exists(), "the failed owned runtime must not be reused again");
+    assert!(!manifest_path.exists(), "the failed ownership record must not hide the next download");
+}
+
+#[test]
 fn every_check_has_a_scene_of_its_own() {
     // The pretend folders belong to the thread that plays the scene, never to a test that only looks.
     let s = Scene::new("own-scene");

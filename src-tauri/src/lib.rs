@@ -449,6 +449,12 @@ fn launch_with_existing_java(
     min_time: Duration,
     report: &dyn Fn(Step),
 ) -> Result<()> {
+    // A manifest is the only proof that this runtime belongs to this Prestarter. Foreign
+    // runtimes stay read-only, but a failed owned runtime must go through the same repair
+    // path as a runtime launched from `install::installed`.
+    let owned_manifest = install::remembered(store).and_then(|owned| {
+        (runner::java_root(java_home) == owned.java_home.as_path()).then_some(owned.manifest)
+    });
     report(Step::Running);
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
     let log = launcher_log(store);
@@ -457,12 +463,34 @@ fn launch_with_existing_java(
         Ok(_) => Ok(()),
         Err(e) => {
             system::log(store, &format!("The launcher could not be started with the existing Java in {}: {e:#}", java_home.display()));
-            // This is deliberately a separate, read-only fallback. Only a launcher Java that
-            // the caller explicitly supplied may be tried next; the offline path passes `None`.
-            // Do not write the owned-Java failure marker or remove the existing runtime.
+            let owned_failed = owned_manifest.is_some();
+            if let Some(manifest) = owned_manifest {
+                // The runtime was reusable only because its version matched. A start failure
+                // still means that this owned installation must be downloaded again next time.
+                remember_failure(
+                    store,
+                    &install::Installed {
+                        manifest,
+                        java_home: java_home.to_path_buf(),
+                    },
+                );
+                runner::remove_java_in_use(store, java_home);
+            } else {
+                // Foreign/read-only runtimes are never adopted, written to, or removed.
+            }
+            // This is deliberately a separate, read-only fallback for foreign Java. Only a
+            // launcher Java that the caller explicitly supplied may be tried next; the offline
+            // path passes `None`.
             if let Some(system) = system {
                 system::log(store, &format!("{e:#}. Trying the Java in {}", system.java_home.display()));
-                if let Err(fallback) = launch_with_system_java(store, system, ours_failed, started, min_time, report) {
+                if let Err(fallback) = launch_with_system_java(
+                    store,
+                    system,
+                    ours_failed || owned_failed,
+                    started,
+                    min_time,
+                    report,
+                ) {
                     system::log(store, &format!("The fallback also failed: {fallback:#}"));
                 } else {
                     return Ok(());
