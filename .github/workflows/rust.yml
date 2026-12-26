@@ -190,6 +190,7 @@ jobs:
           $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $path).Path)
           $company = $versionInfo.CompanyName
           Write-Output "Windows CompanyName: [$company]"
+          Write-Output "::error::Windows CompanyName=[$company]; path=$path"
           if ($company -ne "Haswell.Tech") {
             throw "Unexpected Windows CompanyName: [$company]"
           }
