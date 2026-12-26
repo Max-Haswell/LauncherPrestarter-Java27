@@ -14,6 +14,50 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Для старых английских commit-сообщений перевод задаётся явно.
+RUSSIAN_DESCRIPTIONS = {
+    "a95c466e86b38262f8d8a7deb479d5d6ec2805d0": (
+        "Технические изменения: опубликовано исправление жизненного цикла Java"
+    ),
+}
+
+COMMIT_PREFIXES = {
+    "feat": "Новая возможность",
+    "fix": "Исправление",
+    "chore": "Технические изменения",
+    "docs": "Документация",
+    "refactor": "Рефакторинг",
+    "test": "Тесты",
+    "build": "Сборка",
+    "ci": "Настройки автоматизации",
+    "revert": "Откат",
+}
+
+CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+
+
+def russian_description(sha: str, subject: str) -> str:
+    """Возвращает описание на русском, не допуская английского текста в релиз."""
+    if sha in RUSSIAN_DESCRIPTIONS:
+        return RUSSIAN_DESCRIPTIONS[sha]
+
+    match = re.match(
+        r"^(feat|fix|chore|docs|refactor|test|build|ci|revert)(?:\([^)]*\))?!?:\s*(.+)$",
+        subject,
+        re.IGNORECASE,
+    )
+    description = match.group(2) if match else subject
+    if not CYRILLIC.search(description):
+        raise ValueError(
+            f"Описание изменения {sha[:7]} должно быть на русском. "
+            f"Исправьте сообщение о коммите или добавьте перевод в RUSSIAN_DESCRIPTIONS: {subject}"
+        )
+
+    if match:
+        prefix = COMMIT_PREFIXES[match.group(1).lower()]
+        return f"{prefix}: {description}"
+    return subject
+
 
 def git_output(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
@@ -116,7 +160,8 @@ def render_notes(target: str, previous_tag: str | None, repository: str, java_ur
             commit = f"[{short_sha}](https://github.com/{repository}/commit/{sha})"
         else:
             commit = f"`{short_sha}`"
-        lines.append(f"| {number} | {markdown_cell(subject)} | {commit} |")
+        description = russian_description(sha, subject)
+        lines.append(f"| {number} | {markdown_cell(description)} | {commit} |")
 
     lines.extend(
         [

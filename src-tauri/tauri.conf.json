@@ -29,6 +29,7 @@
   },
   "bundle": {
     "active": false,
+    "publisher": "Haswell.Tech",
     "targets": "all",
     "icon": [
       "icons/32x32.png",
