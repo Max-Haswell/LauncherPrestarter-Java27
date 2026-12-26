@@ -33,9 +33,28 @@ class PrepareReleaseTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     prepare_release.check_release_tag("21")
 
-                self.write_versions(root, "20.0.0")
-                with self.assertRaises(RuntimeError):
-                    prepare_release.check_release_tag("v21")
+        for relative in (
+            "package.json",
+            "src-tauri/tauri.conf.json",
+            "src-tauri/Cargo.toml",
+            "src-tauri/Cargo.lock",
+        ):
+            with self.subTest(version_file=relative), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.write_versions(root, "21.0.0")
+                path = root / relative
+                if path.suffix == ".json":
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    data["version"] = "20.0.0"
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                else:
+                    path.write_text(
+                        path.read_text(encoding="utf-8").replace('version = "21.0.0"', 'version = "20.0.0"', 1),
+                        encoding="utf-8",
+                    )
+                with patch.object(prepare_release, "ROOT", root):
+                    with self.assertRaises(RuntimeError):
+                        prepare_release.check_release_tag("v21")
 
 
 if __name__ == "__main__":

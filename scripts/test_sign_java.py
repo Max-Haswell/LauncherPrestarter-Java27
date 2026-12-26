@@ -25,6 +25,9 @@ class SignJavaTests(unittest.TestCase):
                 self.skipTest(f"symbolic links are unavailable: {error}")
             self.assertTrue(sign_java.key_is_inside_folder(published_key, published))
             self.assertFalse(sign_java.key_is_inside_folder(private, published))
+            with self.assertRaises(SystemExit) as error:
+                sign_java.sign(published_key, published)
+            self.assertIn("inside the published folder", str(error.exception))
 
 
 if __name__ == "__main__":

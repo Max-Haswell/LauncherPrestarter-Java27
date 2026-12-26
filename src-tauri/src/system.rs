@@ -450,7 +450,8 @@ fn folders_of_the_running_java(javaw: &Path) -> Option<(std::path::PathBuf, std:
     let java_home = java_bin.parent()?;
     if !java_home.file_name().is_some_and(|name| {
         name.to_string_lossy().to_ascii_lowercase().starts_with("jre-27")
-    }) {
+    }) || !compatible_java_release(&java_home)
+    {
         return None;
     }
     let updates = java_home.parent()?;
@@ -765,6 +766,22 @@ mod tests {
         fs::write(newer.join("release"), "JAVA_VERSION=\"28.0.1\"\n").unwrap();
 
         assert_eq!(find_java_in(&root), Some(older));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn running_javaw_must_also_match_its_release_file() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-running-release-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("updates").join("jre-27.0.1-winX64");
+        let javaw = home.join("bin").join("javaw.exe");
+        fs::create_dir_all(javaw.parent().unwrap()).unwrap();
+        fs::write(&javaw, b"javaw").unwrap();
+        fs::write(home.join("release"), "JAVA_VERSION=\"28.0.1\"\n").unwrap();
+
+        assert_eq!(folders_of_the_running_java(&javaw), None);
+        fs::write(home.join("release"), "JAVA_VERSION=\"27.0.1\"\n").unwrap();
+        assert!(folders_of_the_running_java(&javaw).is_some());
         fs::remove_dir_all(root).unwrap();
     }
 
