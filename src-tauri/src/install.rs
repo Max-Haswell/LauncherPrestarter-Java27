@@ -552,6 +552,7 @@ mod tests {
             &mut |_, _| {},
             &mut |_, _| {},
         )
+        .map(|_| ())
         .unwrap_err();
         let kept = installed(&store);
         let manifest_unchanged = fs::read(store.join(CURRENT_FILE)).unwrap() == previous_manifest;
