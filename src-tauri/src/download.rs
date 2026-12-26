@@ -271,13 +271,27 @@ fn real_download_file(
 
 /// Open the file without truncating it. Only one prestarter may write to it on Windows.
 fn open_partial(path: &Path) -> Result<File> {
+    // A partial file is written in place so that an interrupted download can be resumed.
+    // Never follow a link: otherwise a link in the store can redirect the download outside it.
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!("Cannot write {}: symbolic link", path.display());
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Also close the check/open race: the kernel must not follow a link swapped in here.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.share_mode(FILE_SHARE_READ);
+        // Do not follow a symbolic link or another reparse point when opening the partial file.
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     options
         .open(path)
@@ -402,6 +416,26 @@ mod tests {
         let error = real_download_file(&[], &manifest, &dest, true, &mut |_, _| {}).unwrap_err();
         assert!(error.to_string().contains("No server address"), "{error}");
         assert!(!dest.exists(), "an invalid request must not create an empty partial file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_download_rejects_a_symbolic_link() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-partial-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside");
+        let destination = root.join("java.part");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &destination).unwrap();
+
+        let result = open_partial(&destination);
+        let error = result.err().map(|error| error.to_string());
+        let contents = std::fs::read(&outside).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(error.is_some(), "a partial-file symlink must be rejected: {error:?}");
+        assert_eq!(contents, b"keep", "the link target must not be opened for writing");
     }
 
     #[test]
