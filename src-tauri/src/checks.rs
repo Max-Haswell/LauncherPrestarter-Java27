@@ -731,7 +731,7 @@ fn failed_read_only_existing_java_uses_fallback_without_deleting_it() {
     s.start(false, false, true).unwrap();
     assert!(s.command().starts_with(&s.program(&current)), "{}", s.command());
     assert!(existing.join("bin").is_dir(), "the read-only runtime must survive");
-    assert!(system_home.join("bin").is_dir(), "the launcher Java must survive");
+    assert!(Path::new(system_home.as_str()).join("bin").is_dir(), "the launcher Java must survive");
     assert!(!s.store.join("prestarter-own-java-failed").exists(), "a foreign runtime is not adopted as ours");
     assert!(!s.prestarter_log().contains("Checksum"), "{}", s.prestarter_log());
 }
