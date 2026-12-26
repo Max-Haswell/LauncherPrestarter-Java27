@@ -242,12 +242,12 @@ fn real_download_file(
     }
     let attempts = ATTEMPTS.max(2 * base_urls.len() as u32);
     // Without `keep` the download starts from the beginning with a new empty file, whatever an
-    // earlier run left behind.
-    let mut file = if keep {
-        open_partial(dest)?
-    } else {
-        File::create(dest).with_context(|| format!("Cannot write {}", dest.display()))?
-    };
+    // earlier run left behind. The file must be readable as well as writable: every attempt
+    // hashes the bytes already present before deciding whether to resume them.
+    let mut file = open_partial(dest)?;
+    if !keep {
+        restart(&mut file)?;
+    }
     let mut attempt = 1;
     loop {
         // `keep = false` means a genuinely fresh download, including every retry.
