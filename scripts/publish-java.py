@@ -125,7 +125,8 @@ def write_atomically(path, data):
         raise
 
 
-def publish(release, platform, output):
+def release_asset(release, platform):
+    """Find and validate one asset without writing anything to the output folder."""
     tag = release["tag_name"]
     extension = PLATFORMS[platform]
     asset_name = f"bellsoft-jre{tag}-{platform}-full.{extension}"
@@ -135,6 +136,13 @@ def publish(release, platform, output):
     algorithm, _, expected = (asset.get("digest") or "").partition(":")
     if algorithm != "sha256":
         sys.exit(f"GitHub did not publish a SHA-256 for {asset_name}")
+    return asset, asset_name, expected
+
+
+def publish(release, platform, output):
+    tag = release["tag_name"]
+    extension = PLATFORMS[platform]
+    asset, asset_name, expected = release_asset(release, platform)
 
     # No '+' in the name: web servers may treat it as a space.
     filename = f"jre-{tag.replace('+', '_')}-{platform}.{extension}"
@@ -320,7 +328,12 @@ def main():
 
     release = find_release(args.version)
     os.makedirs(args.output, exist_ok=True)
-    for platform in args.platform or PLATFORMS:
+    platforms = list(args.platform or PLATFORMS)
+    # Validate the complete selection before the first download: a missing later asset must
+    # not leave a partially refreshed set of platforms behind.
+    for platform in platforms:
+        release_asset(release, platform)
+    for platform in platforms:
         publish(release, platform, args.output)
 
 

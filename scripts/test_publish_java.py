@@ -7,6 +7,7 @@ import json
 import tarfile
 import tempfile
 import unittest
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -224,6 +225,35 @@ class PublishJavaTests(unittest.TestCase):
                     publish_java.publish(release, platform, str(root))
             close.assert_called_once()
             self.assertEqual(list(root.iterdir()), [])
+
+    def test_missing_later_asset_does_not_publish_an_earlier_platform(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "published"
+            body = b"archive"
+            tag = "27.0.1.1"
+            linux = "linux-amd64"
+            release = {
+                "tag_name": tag,
+                "assets": [{
+                    "name": f"bellsoft-jre{tag}-{linux}-full.tar.gz",
+                    "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                    "size": len(body),
+                    "browser_download_url": "https://example.test/java",
+                }],
+            }
+            argv = [
+                "publish-java.py", str(output),
+                "--platform", linux, "--platform", "windows-amd64",
+            ]
+            with (
+                patch.object(publish_java, "find_release", return_value=release),
+                patch.object(publish_java, "open_url", return_value=io.BytesIO(body)),
+                patch.object(sys, "argv", argv),
+            ):
+                with self.assertRaises(SystemExit):
+                    publish_java.main()
+
+            self.assertEqual(list(output.iterdir()), [])
 
     def test_folder_publish_does_not_follow_an_archive_part_symlink(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -131,6 +131,12 @@ def sign(key_path, folder):
             sources.append((manifest, manifest.read_bytes()))
         except OSError as error:
             sys.exit(f"Cannot read manifest {manifest}: {error}")
+    # Check every destination before the first write too. A directory or special file at a
+    # later `.sig` path must not leave earlier signatures refreshed while this one fails.
+    for manifest in manifests:
+        destination = pathlib.Path(f"{manifest}.sig")
+        if destination.exists() and not destination.is_file() and not destination.is_symlink():
+            sys.exit(f"Refusing to replace a non-file signature path: {destination}")
     serialization, _ = crypto()
     key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
     # Finish all signing before the first write as well: a key failure must not leave a
