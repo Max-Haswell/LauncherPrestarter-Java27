@@ -163,8 +163,10 @@ def publish(release, platform, output):
     extension = PLATFORMS[platform]
     asset, asset_name, expected = release_asset(release, platform)
 
-    # No '+' in the name: web servers may treat it as a space.
-    filename = f"jre-{tag.replace('+', '_')}-{platform}.{extension}"
+    # No '+' in the name: web servers may treat it as a space. Include the complete
+    # checksum so a failed manifest update cannot leave an old manifest pointing at
+    # a different archive with the same filename.
+    filename = f"jre-{tag.replace('+', '_')}-{platform}-{expected}.{extension}"
     path = os.path.join(output, filename)
     digest, size = hashlib.sha256(), 0
     print(f"Downloading {asset_name}")

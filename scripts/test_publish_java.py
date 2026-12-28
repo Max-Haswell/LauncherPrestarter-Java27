@@ -139,7 +139,7 @@ class PublishJavaTests(unittest.TestCase):
             body = b"archive"
             tag = "27.0.1.1+5"
             platform = "linux-amd64"
-            filename = f"jre-{tag.replace('+', '_')}-{platform}.tar.gz"
+            filename = f"jre-{tag.replace('+', '_')}-{platform}-{hashlib.sha256(body).hexdigest()}.tar.gz"
             outside = root / "outside.txt"
             outside.write_text("must not change", encoding="utf-8")
             part = output / f"{filename}.part"
@@ -167,6 +167,46 @@ class PublishJavaTests(unittest.TestCase):
             self.assertEqual(outside.read_text(encoding="utf-8"), "must not change")
             self.assertFalse(part.is_symlink())
             self.assertFalse(part.exists())
+
+    def test_failed_manifest_update_preserves_the_previous_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            tag = "27.0.1.1"
+            platform = "linux-amd64"
+            old_body = b"old archive"
+            new_body = b"new archive"
+            old_name = f"jre-{tag}-{platform}.tar.gz"
+            old_archive = output / old_name
+            old_archive.write_bytes(old_body)
+            old_manifest = {
+                "version": tag,
+                "filename": old_name,
+                "size": len(old_body),
+                "sha256": hashlib.sha256(old_body).hexdigest(),
+            }
+            manifest_path = output / f"{platform}.json"
+            manifest_path.write_text(json.dumps(old_manifest), encoding="utf-8")
+            new_sha = hashlib.sha256(new_body).hexdigest()
+            release = {
+                "tag_name": tag,
+                "assets": [{
+                    "name": f"bellsoft-jre{tag}-{platform}-full.tar.gz",
+                    "digest": "sha256:" + new_sha,
+                    "size": len(new_body),
+                    "browser_download_url": "https://example.test/java",
+                }],
+            }
+
+            with (
+                patch.object(publish_java, "open_url", return_value=io.BytesIO(new_body)),
+                patch.object(publish_java, "write_atomically", side_effect=OSError("disk full")),
+            ):
+                with self.assertRaises(OSError):
+                    publish_java.publish(release, platform, str(output))
+
+            self.assertEqual(old_archive.read_bytes(), old_body)
+            self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8")), old_manifest)
+            self.assertEqual(hashlib.sha256(old_archive.read_bytes()).hexdigest(), old_manifest["sha256"])
 
     def test_download_open_failure_closes_the_output(self):
         with tempfile.TemporaryDirectory() as temporary:
