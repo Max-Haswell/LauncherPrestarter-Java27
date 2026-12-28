@@ -177,6 +177,11 @@ impl Scene {
         pretend(|| config::refuse_starting(None));
     }
 
+    /// Only the first Java start fails; a restored or fallback runtime can then start.
+    fn fail_next_start(&self) {
+        pretend(|| std::env::set_var("PRETEND_SPAWN_FAILS", "once"));
+    }
+
     /// The launcher cannot be started, as on the computer of the player: access is denied.
     fn the_start_is_denied(&self) {
         pretend(|| std::env::set_var("PRETEND_SPAWN_FAILS", "1"));
@@ -819,6 +824,38 @@ fn failed_new_java_keeps_the_previous_owned_runtime() {
     let error = s.start(false, false, false).unwrap_err();
     assert!(error.contains("Cannot start"), "{error}");
     assert!(previous.join("bin").is_dir(), "a failed update must not destroy the previous owned runtime");
+}
+
+#[test]
+fn failed_new_java_falls_back_to_restored_previous() {
+    let s = Scene::new("failed-new-fallback");
+    let previous = s.our_java("27.0.0.1");
+    s.offer("27.0.1.1", false);
+    s.fail_next_start();
+
+    s.start(false, false, false).unwrap();
+
+    assert!(s.command().starts_with(&s.program(&previous)), "{}", s.command());
+    assert!(previous.join("bin").is_dir(), "the restored runtime must remain installed");
+    let manifest = fs::read_to_string(s.store.join("prestarter-java27.json")).unwrap();
+    assert!(manifest.contains("27.0.0.1"), "the old manifest must be restored: {manifest}");
+    assert!(!s.store.join("prestarter-own-java-failed").exists());
+}
+
+#[test]
+fn failed_same_directory_reinstall_can_launch_restored_previous() {
+    let s = Scene::new("failed-same-directory-fallback");
+    let previous = s.our_java("27.0.1.1");
+    s.offer("27.0.1.1+5", false);
+    s.fail_next_start();
+
+    s.start(true, false, false).unwrap();
+
+    assert!(s.command().contains("-jar"), "the restored runtime must actually start: {}", s.command());
+    assert!(previous.join("bin").is_dir());
+    let manifest = fs::read_to_string(s.store.join("prestarter-java27.json")).unwrap();
+    assert!(!manifest.contains("+5"), "the failed build must not remain in the manifest: {manifest}");
+    assert!(!s.store.join("prestarter-own-java-failed").exists());
 }
 
 #[test]

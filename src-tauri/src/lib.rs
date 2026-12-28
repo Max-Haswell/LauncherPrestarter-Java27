@@ -344,9 +344,11 @@ pub(crate) fn update_and_spawn(
         }
         Err(e) => {
             system::log(store, &format!("The launcher could not be started with the Java in {}: {e:#}", java.java_home.display()));
+            let mut restored = None;
             if java.has_previous() {
                 match java.rollback_previous(store) {
-                    Some(_) => {
+                    Some(previous) => {
+                        restored = Some(previous);
                         system::log(store, "The new Java could not be started; restored the previous installation");
                         // The new runtime is gone. Restore the marker state that belonged to
                         // the predecessor instead of leaving a marker for a different SHA.
@@ -369,6 +371,35 @@ pub(crate) fn update_and_spawn(
                 remember_failure(store, &java);
                 // Nothing of ours stays behind that could not be used: the folder goes too.
                 runner::remove_java_in_use(store, &java.java_home);
+            }
+            if let Some(previous) = restored {
+                // A previously failed runtime is not retried. Otherwise the restored predecessor
+                // is a real fallback, not just a folder left on disk for the next invocation.
+                let already_failed = failed_sha
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&previous.manifest.sha256));
+                if !already_failed {
+                    system::log(store, &format!("Trying the restored Java in {}", previous.java_home.display()));
+                    match spawn_installed_launcher(&previous.java_home, system.as_ref(), &log, false) {
+                        Ok(_) => {
+                            // Clear only a marker for this runtime. A marker for a different
+                            // installation must survive a successful read-only fallback.
+                            if failed_sha256(store)
+                                .is_none_or(|sha| sha.eq_ignore_ascii_case(&previous.manifest.sha256))
+                            {
+                                clear_failure(store);
+                            }
+                            return Ok(());
+                        }
+                        Err(restored_error) => {
+                            system::log(store, &format!("The restored Java also failed: {restored_error:#}"));
+                            // The predecessor was restored successfully, so its failure must not
+                            // turn into cleanup of that restored runtime. Keep it for the next
+                            // repair attempt and remember only its own failure state.
+                            remember_failure(store, &previous);
+                        }
+                    }
+                }
             }
             if let Some(system) = &system {
                 system::log(store, &format!("{e:#}. Trying the Java in {}", system.java_home.display()));

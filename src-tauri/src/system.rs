@@ -3,8 +3,6 @@ use anyhow::{bail, Result};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions, TryLockError},
-    io::BufRead,
-    io::BufReader,
     io::Write,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -252,19 +250,16 @@ pub fn check_free_space(free: Option<u64>, needed: u64) -> Result<()> {
 /// older runtime that can actually be started. The returned path is the real Java home, so the
 /// macOS `Contents/Home` layout is handled as well.
 fn compatible_java_release(home: &Path) -> bool {
-    // Older launchers and hand-copied runtimes do not always have a release file. Keep those
-    // discoverable, but never select a runtime whose own metadata explicitly names another
-    // Java major just because its directory is named `jre-27…`.
+    // Older launchers and hand-copied runtimes do not always have a release file. Only a
+    // genuinely missing file gets that legacy fallback. A link, unreadable file, or malformed
+    // metadata is not proof of Java 27 and must not hide an older usable runtime.
     let release = match crate::safe_fs::read(&home.join("release")) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(release) => release,
-            // Keep the legacy fallback for metadata that cannot be decoded, as before.
-            Err(_) => return true,
+            Err(_) => return false,
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        // A link or another non-regular entry is not evidence of a Java version.
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return false,
-        Err(_) => return true,
+        Err(_) => return false,
     };
     java_release_version(&release).is_some_and(|version| {
         version
@@ -575,12 +570,13 @@ pub fn versions_match(existing: &str, offered: &str) -> bool {
 /// Whether this Java is the one the server offers. `JAVA_VERSION` usually omits the build
 /// suffix (`27.0.1.1`), while a release manifest can contain it (`27.0.1.1+5`).
 pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool {
-    let Ok(file) = crate::safe_fs::open_read(&java_home.join("release")) else {
+    let Ok(bytes) = crate::safe_fs::read(&java_home.join("release")) else {
         return false;
     };
-    let lines: Vec<String> = BufReader::new(file).lines().map_while(|line| line.ok()).collect();
-    java_release_version(&lines.join("\n"))
-        .is_some_and(|version| versions_match(&version, &offered.version))
+    let Ok(release) = String::from_utf8(bytes) else {
+        return false;
+    };
+    java_release_version(&release).is_some_and(|version| versions_match(&version, &offered.version))
 }
 
 /// Append a line with the time and version to `logs/prestarter.log`.
@@ -839,6 +835,49 @@ mod tests {
         assert_eq!(discovered, None, "a link must not supply Java version metadata");
         assert!(!same, "a link must not make another runtime match the offer");
         assert_eq!(contents, b"JAVA_VERSION=\"27.0.1\"\n");
+    }
+
+    #[test]
+    fn rejects_non_utf8_release_metadata_for_discovery() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-release-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let older = root.join("updates").join("jre-27.0.1-winX64");
+        let newer = root.join("updates").join("jre-27.0.2-winX64");
+        for home in [&older, &newer] {
+            let executable = crate::runner::java_executable_file(home);
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(&executable, b"java").unwrap();
+        }
+        fs::write(older.join("release"), "JAVA_VERSION=\"27.0.1\"\n").unwrap();
+        // The valid-looking first line must not make malformed metadata trustworthy.
+        fs::write(newer.join("release"), b"JAVA_VERSION=\"28.0.1\"\n\xff").unwrap();
+
+        let discovered = find_java_in(&root);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(discovered, Some(older), "malformed metadata must not select the newer runtime");
+    }
+
+    #[test]
+    fn same_java_rejects_trailing_invalid_utf8() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-release-utf8-match-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("updates").join("jre-27.0.1-winX64");
+        let executable = crate::runner::java_executable_file(&home);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        fs::write(home.join("release"), b"JAVA_VERSION=\"27.0.1\"\n\xff").unwrap();
+        let offered = crate::download::Manifest {
+            version: "27.0.1".into(),
+            filename: "jre.tar.gz".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+
+        let same = same_java(&home, &offered);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(!same, "a malformed release file must not prove a version match");
     }
 
     #[test]

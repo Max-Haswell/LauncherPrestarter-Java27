@@ -314,10 +314,16 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
     if !crate::config::in_pretend() {
         return Err(anyhow::anyhow!("Access is denied"));
     }
-    let refused = match env::var("PRETEND_SPAWN_FAILS").as_deref() {
-        Ok("1") => true,
-        Ok("ours") => !ours_failed,
-        Ok("launcher") => launcher_file.file_name().is_some_and(|name| name == "HaswellTest.exe"),
+    let failure_mode = env::var("PRETEND_SPAWN_FAILS").ok();
+    let refused = match failure_mode.as_deref() {
+        Some("1") => true,
+        Some("ours") => !ours_failed,
+        Some("launcher") => launcher_file.file_name().is_some_and(|name| name == "HaswellTest.exe"),
+        Some("once") => {
+            // Fail only the first attempted Java so a regression can exercise the fallback.
+            std::env::remove_var("PRETEND_SPAWN_FAILS");
+            true
+        }
         _ => false,
     };
     if refused {
