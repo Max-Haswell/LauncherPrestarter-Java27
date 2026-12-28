@@ -189,7 +189,7 @@ pub fn download_file(
             let archive = crate::config::pretend_offered()
                 .map(|(_, archive)| archive)
                 .ok_or_else(|| anyhow!("Request failed: the server is not reachable"))?;
-            std::fs::write(dest, &archive).with_context(|| format!("Cannot write {}", dest.display()))?;
+            crate::safe_fs::write(dest, &archive).with_context(|| format!("Cannot write {}", dest.display()))?;
             // The same check as after a real download: size and checksum of what was written.
             #[allow(unused_variables)]
             if let Err(e) = verify_file(dest, manifest) {
@@ -212,7 +212,7 @@ pub const DAMAGED: &str = "Checksum mismatch: the downloaded Java archive is dam
 
 /// Whether the file on disk is the archive of the manifest: its size and its SHA-256.
 pub fn verify_file(path: &Path, manifest: &Manifest) -> Result<()> {
-    let mut file = File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let mut file = crate::safe_fs::open_read(path).with_context(|| format!("Cannot read {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     let mut size: u64 = 0;

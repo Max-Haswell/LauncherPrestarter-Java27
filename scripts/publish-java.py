@@ -46,6 +46,14 @@ def version_key(tag):
     return [int(part) for part in re.findall(r"\d+", tag)]
 
 
+def valid_java_version(version):
+    """Match the version grammar accepted by the prestarter manifest validator."""
+    if not isinstance(version, str) or re.fullmatch(r"[A-Za-z0-9._+-]+", version) is None:
+        return False
+    feature = re.split(r"[.+_-]", version, 1)[0]
+    return feature.isdigit() and int(feature) == FEATURE
+
+
 def find_release(version):
     if version:
         with open_url(f"{API}/tags/{urllib.parse.quote(version)}") as response:
@@ -59,8 +67,8 @@ def find_release(version):
         if not releases:
             sys.exit(f"No Java {FEATURE} release found, pass --version")
         release = max(releases, key=lambda r: version_key(r["tag_name"]))
-    if version_key(release["tag_name"])[:1] != [FEATURE]:
-        sys.exit(f"{release['tag_name']} is not Java {FEATURE}")
+    if not valid_java_version(release["tag_name"]):
+        sys.exit(f"{release['tag_name']} is not a valid Java {FEATURE} version")
     return release
 
 
@@ -128,6 +136,8 @@ def write_atomically(path, data):
 def release_asset(release, platform):
     """Find and validate one asset without writing anything to the output folder."""
     tag = release["tag_name"]
+    if not valid_java_version(tag):
+        sys.exit(f"Invalid Java version in release: {tag}")
     extension = PLATFORMS[platform]
     asset_name = f"bellsoft-jre{tag}-{platform}-full.{extension}"
     asset = next((a for a in release["assets"] if a["name"] == asset_name), None)
@@ -266,8 +276,8 @@ def publish_folder(folder, output, platform=None):
         sys.exit(f"No such folder: {folder}")
     home, properties = read_release_file(folder)
     version = properties.get("JAVA_VERSION", "")
-    if version_key(version)[:1] != [FEATURE]:
-        sys.exit(f"Java {FEATURE} is required, this folder has '{version}'")
+    if not valid_java_version(version):
+        sys.exit(f"Java {FEATURE} with a safe version is required, this folder has '{version}'")
     platform = platform or folder_platform(properties)
     java = "javaw.exe" if platform.startswith("windows") else "java"
     if not os.path.isfile(os.path.join(home, "bin", java)):

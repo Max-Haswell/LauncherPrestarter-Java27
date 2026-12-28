@@ -38,9 +38,24 @@ pub fn java_executable_file(java_dir: &Path) -> PathBuf {
 /// Find the actual Java home in an unpacked runtime. Most archives use the directory itself;
 /// macOS archives keep it in `Contents/Home` below that directory.
 pub fn java_home_in(dir: &Path) -> Option<PathBuf> {
+    // Do not let a link at the archive root or at bin/java redirect discovery to an
+    // executable outside the runtime. Internal links remain valid after canonicalization.
+    if !fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return None;
+    }
+    let root = dir.canonicalize().ok()?;
     [dir.to_path_buf(), dir.join("Contents").join("Home")]
         .into_iter()
-        .find(|home| java_executable_file(home).is_file())
+        .find(|home| {
+            let executable = java_executable_file(home);
+            if !executable.is_file() {
+                return false;
+            }
+            let (Ok(home), Ok(executable)) = (home.canonicalize(), executable.canonicalize()) else {
+                return false;
+            };
+            home.starts_with(&root) && executable.starts_with(&home)
+        })
 }
 
 /// The archive/installation root for a Java home, including the macOS `Contents/Home` layout.
@@ -174,7 +189,7 @@ fn spawn_launcher_impl(
         #[cfg(windows)]
         if let Some((launcher, _)) = launcher_beside_store(store_of_log(log)) {
             let renamed = store_of_log(log).join(format!("{OWN_COPY}{launcher}"));
-            if fs::copy(&current_exe, &renamed).is_ok() {
+            if crate::safe_fs::copy(&current_exe, &renamed).is_ok() {
                 let started = start_launcher(&java_exe, &renamed, &args_of_this_process(), log, ours_failed);
                 let started = started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
                 if started.is_err() {
@@ -189,7 +204,7 @@ fn spawn_launcher_impl(
         #[cfg(windows)]
         if let Some(launcher) = launcher_of_this_computer() {
             let renamed = store_of_log(log).join(format!("{OWN_COPY}{launcher}"));
-            if fs::copy(&current_exe, &renamed).is_ok() {
+            if crate::safe_fs::copy(&current_exe, &renamed).is_ok() {
                 let started = start_launcher(&java_exe, &renamed, &args_of_this_process(), log, ours_failed);
                 let started = started.map_err(|e| e.context(format!("Cannot start {}", java_exe.display())));
                 if started.is_err() {
@@ -320,7 +335,15 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
 
 /// Open the current output without truncating a file that rotation could not preserve.
 fn open_launcher_output(log: &Path) -> std::io::Result<File> {
-    OpenOptions::new().create(true).append(true).write(true).open(log)
+    if log.parent().is_some_and(|parent| {
+        fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "The launcher log directory is a symbolic link",
+        ));
+    }
+    crate::safe_fs::open_append(log)
 }
 
 /// The `bin` folder of a Java this prestarter installed in `updates`, e.g. `jre-27.0.1.1-winX64`.
@@ -392,7 +415,7 @@ fn rotate_launcher_log(log: &Path) {
     if let Some(parent) = log.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if !fs::metadata(log).is_ok_and(|m| m.len() > 0) {
+    if !fs::symlink_metadata(log).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return;
     }
     let previous = log.with_extension("previous.log");
@@ -415,7 +438,7 @@ fn first_free_previous_log(log: &Path) -> PathBuf {
     let mut number = 2;
     loop {
         let candidate = log.with_extension(format!("previous-{number}.log"));
-        if !candidate.exists() {
+        if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
         number += 1;
@@ -427,10 +450,13 @@ fn first_free_previous_log(log: &Path) -> PathBuf {
 /// removed only after the complete copy. If that removal fails, the copy is removed too so
 /// the next start retries instead of making duplicate archives.
 fn preserve_log(source: &Path, destination: &Path) -> bool {
+    if !crate::safe_fs::is_regular_file(source) {
+        return false;
+    }
     if fs::rename(source, destination).is_ok() {
         return true;
     }
-    if destination.exists() {
+    if fs::symlink_metadata(destination).is_ok() {
         return false;
     }
     let copied = (|| -> std::io::Result<()> {
@@ -563,7 +589,7 @@ fn copy_of_this_file(store: &Path) -> Option<PathBuf> {
     let current_exe = env::current_exe().ok()?;
     let name = current_exe.file_name()?;
     let copy = store.join(format!("{OWN_COPY}{}", name.to_string_lossy()));
-    fs::copy(&current_exe, &copy).ok().map(|_| copy)
+    crate::safe_fs::copy(&current_exe, &copy).ok().map(|_| copy)
 }
 
 /// A complete runtime is still usable Java, even when its old name was `jre-own-*`.
@@ -797,6 +823,25 @@ mod tests {
         assert!(!own_java_name("jre-27.0.1.1-winX64.json"));
         assert!(!own_java_name("jre-21.0.2-winX64"));
         assert!(!own_java_name("prestarter-tmp-1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_discovery_rejects_an_external_executable_link() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-java-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("jre");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        let outside = root.join("outside-java");
+        fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("bin").join("java")).unwrap();
+        assert!(java_home_in(&home).is_none(), "an external executable must not be adopted");
+
+        fs::remove_file(home.join("bin").join("java")).unwrap();
+        fs::write(home.join("bin").join("java-real"), b"inside").unwrap();
+        std::os::unix::fs::symlink("java-real", home.join("bin").join("java")).unwrap();
+        assert_eq!(java_home_in(&home), Some(home.clone()), "an internal link is safe");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

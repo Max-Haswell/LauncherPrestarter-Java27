@@ -36,16 +36,16 @@ pub fn prepare_logs(store: &Path) {
     }
     for name in [PRESTARTER_LOG, "prestarter-launcher.log", "prestarter-launcher.previous.log"] {
         let source = store.join(name);
-        if !source.is_file() {
+        if !crate::safe_fs::is_regular_file(&source) {
             continue;
         }
         let direct = directory.join(name);
-        let destination = if direct.exists() {
+        let destination = if fs::symlink_metadata(&direct).is_ok() {
             let stem = name.strip_suffix(".log").unwrap_or(name);
             let mut number = 1;
             loop {
                 let candidate = directory.join(format!("{stem}.legacy-{number}.log"));
-                if !candidate.exists() {
+                if fs::symlink_metadata(&candidate).is_err() {
                     break candidate;
                 }
                 number += 1;
@@ -58,12 +58,15 @@ pub fn prepare_logs(store: &Path) {
 }
 
 fn move_legacy_log(source: &Path, destination: &Path) {
+    if !crate::safe_fs::is_regular_file(source) {
+        return;
+    }
     if fs::rename(source, destination).is_ok() {
         return;
     }
     // Never overwrite an existing log. If Windows refuses the rename because the old log is
     // open, a new-file copy still preserves its contents; remove the source only after that.
-    if destination.exists() {
+    if fs::symlink_metadata(destination).is_ok() {
         return;
     }
     let copied = (|| -> std::io::Result<()> {
@@ -581,7 +584,8 @@ pub fn log(store: &Path, message: &str) {
     // Logging is also an entry point used by checks and by early error paths. Migrate old
     // files here as well, so those paths cannot leave reports beside the new log directory.
     prepare_logs(store);
-    let too_big = fs::metadata(log_dir(store).join(PRESTARTER_LOG)).is_ok_and(|m| m.len() > MAX_LOG_SIZE);
+    let too_big = fs::symlink_metadata(log_dir(store).join(PRESTARTER_LOG))
+        .is_ok_and(|m| m.is_file() && m.len() > MAX_LOG_SIZE);
     append_line(store, PRESTARTER_LOG, too_big, message);
 }
 
@@ -603,13 +607,16 @@ fn append_line(store: &Path, name: &str, too_big: bool, message: &str) {
     let directory = log_dir(store);
     let path = directory.join(name);
     let _ = fs::create_dir_all(&directory);
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(!too_big)
-        .write(true)
-        .truncate(too_big)
-        .open(path)
-    {
+    // The logs directory itself must not redirect all subsequent writes elsewhere.
+    if fs::symlink_metadata(&directory).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let opened = if too_big {
+        crate::safe_fs::open_truncate(&path)
+    } else {
+        crate::safe_fs::open_append(&path)
+    };
+    if let Ok(mut file) = opened {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -708,6 +715,27 @@ mod tests {
         assert!(check_free_space(None, u64::MAX).is_ok());
         assert!(check_free_space(Some(10), 10).is_ok());
         assert!(check_free_space(Some(9), 10).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_write_does_not_follow_a_symbolic_link() {
+        let _alone = crate::config::pretend_no_launcher();
+        let root = std::env::temp_dir().join(format!("prestarter-test-log-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("logs")).unwrap();
+        crate::config::pretend_folder_of_its_own(&root);
+        let outside = root.join("outside");
+        let original = vec![b'x'; 100_001];
+        fs::write(&outside, &original).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("logs").join(PRESTARTER_LOG)).unwrap();
+
+        log(&root, "must not be written");
+        let contents = fs::read(&outside).unwrap();
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(contents, original, "a log link must not truncate or append to its target");
     }
 
     #[test]

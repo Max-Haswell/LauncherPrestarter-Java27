@@ -2,6 +2,7 @@ mod config;
 mod download;
 mod install;
 mod runner;
+mod safe_fs;
 mod system;
 #[cfg(test)]
 mod checks;
@@ -368,8 +369,9 @@ fn failed_sha256(store: &Path) -> Option<String> {
     if !config::may_touch(store) {
         return None;
     }
-    std::fs::read_to_string(store.join(FAILED_FILE))
+    safe_fs::read(&store.join(FAILED_FILE))
         .ok()
+        .and_then(|sha256| String::from_utf8(sha256).ok())
         .map(|sha256| sha256.trim().to_string())
         .filter(|sha256| !sha256.is_empty())
 }
@@ -381,9 +383,9 @@ fn remember_failure(store: &Path, java: &install::Installed) {
     }
     // The manifest too, so that the launcher can finish installing a Java that could not be started.
     if let Ok(json) = serde_json::to_string_pretty(&java.manifest) {
-        let _ = std::fs::write(store.join(install::CURRENT_FILE), json);
+        let _ = safe_fs::write(&store.join(install::CURRENT_FILE), json.as_bytes());
     }
-    let _ = std::fs::write(store.join(FAILED_FILE), &java.manifest.sha256);
+    let _ = safe_fs::write(&store.join(FAILED_FILE), java.manifest.sha256.as_bytes());
 }
 
 /// Forget a failure only after this Prestarter's own Java has started successfully.
@@ -588,7 +590,7 @@ fn get_language() -> Option<String> {
     if !config::may_touch(&store) {
         return None;
     }
-    let text = std::fs::read_to_string(store.join(LANGUAGE_FILE)).ok()?;
+    let text = String::from_utf8(safe_fs::read(&store.join(LANGUAGE_FILE)).ok()?).ok()?;
     // Notepad may add a byte order mark.
     Some(text.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
 }
@@ -601,7 +603,7 @@ fn set_language(language: String) -> Result<(), String> {
         return Ok(());
     }
     std::fs::create_dir_all(&store)
-        .and_then(|()| std::fs::write(store.join(LANGUAGE_FILE), language))
+        .and_then(|()| safe_fs::write(&store.join(LANGUAGE_FILE), language.as_bytes()))
         .map_err(|e| e.to_string())
 }
 

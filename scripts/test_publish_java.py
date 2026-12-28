@@ -86,6 +86,31 @@ class PublishJavaTests(unittest.TestCase):
             self.assertNotIn("+", manifest["filename"])
             self.assertTrue((output / manifest["filename"]).is_file())
 
+    def test_java_version_cannot_escape_the_output_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            (source / "bin").mkdir(parents=True)
+            (source / "bin" / "java").write_bytes(b"java")
+            (source / "release").write_text(
+                'JAVA_VERSION="27/../../escaped"\n'
+                'OS_NAME="Linux"\n'
+                'OS_ARCH="x86_64"\n'
+                'MODULES="javafx.controls"\n',
+                encoding="utf-8",
+            )
+            output = root / "published"
+            # This directory makes the old path resolution reach the parent of output.
+            (output / "jre-27").mkdir(parents=True)
+
+            with self.assertRaises(SystemExit):
+                publish_java.publish_folder(str(source), str(output), "linux-amd64")
+            with self.assertRaises(SystemExit):
+                publish_java.release_asset({"tag_name": "27/../../escaped", "assets": []}, "linux-amd64")
+
+            self.assertEqual(list(root.glob("escaped*")), [])
+            self.assertFalse((output / "linux-amd64.json").exists())
+
     def test_atomic_write_does_not_follow_a_stale_part_symlink(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

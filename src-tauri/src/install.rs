@@ -49,8 +49,8 @@ pub fn installed(store: &Path) -> Option<Installed> {
     if !crate::config::may_touch(store) {
         return None;
     }
-    let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
-    let manifest: Manifest = serde_json::from_str(&json).ok()?;
+    let json = crate::safe_fs::read(&store.join(CURRENT_FILE)).ok()?;
+    let manifest: Manifest = serde_json::from_slice(&json).ok()?;
     manifest.validate().ok()?;
     let root = java_dir(store, &manifest);
     let java_home = java_home_in(&root)?;
@@ -69,8 +69,8 @@ pub fn remembered(store: &Path) -> Option<Installed> {
     if !crate::config::may_touch(store) {
         return None;
     }
-    let json = fs::read_to_string(store.join(CURRENT_FILE)).ok()?;
-    let manifest: Manifest = serde_json::from_str(&json).ok()?;
+    let json = crate::safe_fs::read(&store.join(CURRENT_FILE)).ok()?;
+    let manifest: Manifest = serde_json::from_slice(&json).ok()?;
     manifest.validate().ok()?;
     Some(Installed { java_home: java_dir(store, &manifest), manifest })
 }
@@ -115,7 +115,7 @@ pub fn install(
     }
     // The archive and about three times as much for the unpacked files. A partial file can
     // pay for at most one archive: an oversized leftover must not reduce the extraction reserve.
-    let downloaded = fs::metadata(&archive).map_or(0, |m| m.len());
+    let downloaded = fs::symlink_metadata(&archive).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
     let credit = downloaded.min(manifest.size);
     let needed = manifest.size.saturating_mul(4).saturating_sub(credit);
     check_free_space(free_space(store), needed)?;
@@ -203,7 +203,7 @@ fn install_from(
     }
     // The marker belongs to the actual Java home. In a macOS archive that is Contents/Home,
     // not the archive root; otherwise `installed` would never see an interrupted installation.
-    fs::write(root_java_home.join(UNFINISHED_FILE), b"")?;
+    crate::safe_fs::write(&root_java_home.join(UNFINISHED_FILE), b"")?;
     fs::create_dir_all(store.join("updates"))?;
     let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
     if replaced.exists() {
@@ -232,7 +232,7 @@ fn install_from(
     let pending = temp.join(CURRENT_FILE);
     let mut manifest_committed = false;
     let committed = (|| -> Result<Installed> {
-        fs::write(&pending, serde_json::to_string_pretty(manifest)?)?;
+        crate::safe_fs::write(&pending, serde_json::to_string_pretty(manifest)?.as_bytes())?;
         fs::rename(&pending, &manifest_path)?;
         manifest_committed = true;
 
@@ -260,7 +260,7 @@ fn install_from(
             };
             if manifest_committed && old_restored {
                 if let Some(previous) = previous_manifest {
-                    let _ = fs::write(&manifest_path, previous);
+                    let _ = crate::safe_fs::write(&manifest_path, &previous);
                 } else {
                     let _ = fs::remove_file(&manifest_path);
                 }
@@ -281,9 +281,9 @@ pub fn may_stay_in_use(store: &Path, target: &Path) -> bool {
     let Ok(entries) = fs::read_dir(store.join("updates")) else {
         return false;
     };
-    let ours = fs::read_to_string(store.join(CURRENT_FILE))
+    let ours = crate::safe_fs::read(&store.join(CURRENT_FILE))
         .ok()
-        .and_then(|json| serde_json::from_str::<Manifest>(&json).ok());
+        .and_then(|json| serde_json::from_slice::<Manifest>(&json).ok());
     let ours = ours.is_some_and(|manifest| java_dir(store, &manifest) != target);
     ours && entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -426,6 +426,64 @@ fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<(
     Ok(())
 }
 
+fn link_target_escapes(dest: &Path, link: &Path, target: &Path) -> bool {
+    if target.is_absolute() || target.has_root() {
+        return true;
+    }
+    let Ok(relative) = link.strip_prefix(dest) else {
+        return true;
+    };
+    let mut depth = 0usize;
+    let parent = relative.parent().unwrap_or(Path::new(""));
+    for component in parent.components().chain(target.components()) {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => return true,
+        }
+    }
+    false
+}
+
+/// `unpack_in` checks the parent of each entry, but a final symlink can itself point outside.
+/// Check both its lexical target and its resolved target without following directory links while
+/// walking the extracted tree. Safe internal links remain supported.
+fn validate_archive_links(dest: &Path) -> Result<()> {
+    fn visit(dest: &Path, root: &Path, directory: &Path) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                let target = fs::read_link(&path)?;
+                if link_target_escapes(dest, &path, &target) {
+                    bail!("Unsafe symbolic link in archive: {}", path.display());
+                }
+                match fs::canonicalize(&path) {
+                    Ok(resolved) if !resolved.starts_with(root) => {
+                        bail!("Symbolic link escapes the archive destination: {}", path.display());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).with_context(|| format!("Cannot resolve {}", path.display())),
+                }
+            } else if kind.is_dir() {
+                visit(dest, root, &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    let root = dest.canonicalize()?;
+    visit(dest, root.as_path(), dest)
+}
+
 fn extract_tar_gz(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<()> {
     let file = File::open(archive)?;
     let total = file.metadata()?.len();
@@ -439,6 +497,7 @@ fn extract_tar_gz(archive: &Path, dest: &Path, progress: &mut Progress) -> Resul
             bail!("Unsafe path in archive: {}", entry.path()?.display());
         }
     }
+    validate_archive_links(dest)?;
     Ok(())
 }
 
@@ -792,6 +851,29 @@ mod tests {
 
         assert!(error.is_some(), "an escaping archive link must be rejected");
         assert!(!escaped, "an archive link must not write outside the extraction folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extraction_rejects_a_final_symlink_to_an_external_executable() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-tar-final-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let destination = root.join("unpacked");
+        fs::create_dir_all(&destination).unwrap();
+        let outside = root.join("outside-java");
+        fs::write(&outside, b"outside").unwrap();
+        let archive = root.join("external-link.tar.gz");
+        let target = outside.to_string_lossy().into_owned();
+        fs::write(&archive, tar_gz_with_link("jre/bin/java", &target, "jre/release")).unwrap();
+
+        let result = extract_tar_gz(&archive, &destination, &mut |_, _| {});
+        let discovered = java_home_in(&destination.join("jre"));
+        let contents = fs::read(&outside).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_err(), "an external final symlink must be rejected: {result:?}");
+        assert!(discovered.is_none(), "the external executable must not be discovered");
+        assert_eq!(contents, b"outside");
     }
 
     #[cfg(unix)]
