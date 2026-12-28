@@ -810,6 +810,32 @@ fn reuses_a_legacy_java_without_release_metadata() {
 }
 
 #[test]
+fn failed_new_java_keeps_the_previous_owned_runtime() {
+    let s = Scene::new("failed-new-keeps-previous");
+    let previous = s.our_java("27.0.0.1");
+    s.offer("27.0.1.1", false);
+    s.nothing_can_start();
+
+    let error = s.start(false, false, false).unwrap_err();
+    assert!(error.contains("Cannot start"), "{error}");
+    assert!(previous.join("bin").is_dir(), "a failed update must not destroy the previous owned runtime");
+}
+
+#[test]
+fn failed_same_directory_reinstall_restores_previous_manifest() {
+    let s = Scene::new("failed-reinstall-keeps-previous");
+    let previous = s.our_java("27.0.1.1");
+    s.offer("27.0.1.1+5", false);
+    s.nothing_can_start();
+
+    let error = s.start(true, false, false).unwrap_err();
+    assert!(error.contains("Cannot start"), "{error}");
+    assert!(previous.join("bin").is_dir(), "the same-directory predecessor must be restored");
+    let manifest = fs::read_to_string(s.store.join("prestarter-java27.json")).unwrap();
+    assert!(!manifest.contains("+5"), "the failed build must not replace the old manifest: {manifest}");
+}
+
+#[test]
 fn failed_owned_java_is_not_reused_without_system_fallback() {
     let s = Scene::new("failed-owned-no-system");
     let home = s.failed_java_of_ours("27.0.1.1");

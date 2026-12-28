@@ -139,6 +139,12 @@ pub fn spawn_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path
     spawn_launcher_impl(java_dir, system, log, ours_failed, true)
 }
 
+/// Start an owned installation without removing it here. The caller must commit it after a
+/// successful start or roll it back together with its predecessor after a failed start.
+pub fn spawn_installed_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path, ours_failed: bool) -> Result<Started> {
+    spawn_launcher_impl(java_dir, system, log, ours_failed, false)
+}
+
 /// Start with Java that was already present, but was not necessarily installed by this Prestarter.
 /// Unlike a Java installed by this Prestarter, it must survive a failed start.
 pub fn spawn_existing_launcher(java_dir: &Path, system: Option<&LauncherJava>, log: &Path, ours_failed: bool) -> Result<Started> {

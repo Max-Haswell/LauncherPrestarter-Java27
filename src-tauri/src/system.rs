@@ -255,16 +255,24 @@ fn compatible_java_release(home: &Path) -> bool {
     // Older launchers and hand-copied runtimes do not always have a release file. Keep those
     // discoverable, but never select a runtime whose own metadata explicitly names another
     // Java major just because its directory is named `jre-27…`.
-    match fs::read_to_string(home.join("release")) {
-        Ok(release) => java_release_version(&release).is_some_and(|version| {
-            version
-                .split(['.', '+', '-', '_'])
-                .next()
-                .and_then(|part| part.parse::<u32>().ok())
-                == Some(crate::config::JAVA_FEATURE_VERSION)
-        }),
-        Err(_) => true,
-    }
+    let release = match crate::safe_fs::read(&home.join("release")) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(release) => release,
+            // Keep the legacy fallback for metadata that cannot be decoded, as before.
+            Err(_) => return true,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        // A link or another non-regular entry is not evidence of a Java version.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return false,
+        Err(_) => return true,
+    };
+    java_release_version(&release).is_some_and(|version| {
+        version
+            .split(['.', '+', '-', '_'])
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            == Some(crate::config::JAVA_FEATURE_VERSION)
+    })
 }
 
 pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
@@ -567,7 +575,7 @@ pub fn versions_match(existing: &str, offered: &str) -> bool {
 /// Whether this Java is the one the server offers. `JAVA_VERSION` usually omits the build
 /// suffix (`27.0.1.1`), while a release manifest can contain it (`27.0.1.1+5`).
 pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool {
-    let Ok(file) = File::open(java_home.join("release")) else {
+    let Ok(file) = crate::safe_fs::open_read(&java_home.join("release")) else {
         return false;
     };
     let lines: Vec<String> = BufReader::new(file).lines().map_while(|line| line.ok()).collect();
@@ -802,6 +810,35 @@ mod tests {
         }
         assert!(find_java_in(&root).is_some_and(|home| home.ends_with("jre-27.0.10-winX64")));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_symlink_is_not_trusted_for_java_discovery() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-release-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("updates").join("jre-27.0.1-winX64");
+        let executable = crate::runner::java_executable_file(&home);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        let outside = root.join("outside-release");
+        fs::write(&outside, "JAVA_VERSION=\"27.0.1\"\n").unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("release")).unwrap();
+        let offered = crate::download::Manifest {
+            version: "27.0.1".into(),
+            filename: "jre.tar.gz".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+
+        let discovered = find_java_in(&root);
+        let same = same_java(&home, &offered);
+        let contents = fs::read(&outside).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(discovered, None, "a link must not supply Java version metadata");
+        assert!(!same, "a link must not make another runtime match the offer");
+        assert_eq!(contents, b"JAVA_VERSION=\"27.0.1\"\n");
     }
 
     #[test]

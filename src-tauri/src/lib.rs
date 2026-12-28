@@ -19,7 +19,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     config::{java_urls, platform, store_dir, PUBLIC_KEY},
     download::fetch_manifest,
-    runner::{check_launcher_attached, launcher_log, remove_java_copies, spawn_launcher},
+    runner::{check_launcher_attached, launcher_log, remove_java_copies, spawn_installed_launcher, spawn_launcher},
 };
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -285,7 +285,7 @@ pub(crate) fn update_and_spawn(
             {
                 Ok(java)
             }
-            _ => install::install(
+            _ => install::install_for_launch(
                 store,
                 &urls,
                 &manifest,
@@ -300,7 +300,7 @@ pub(crate) fn update_and_spawn(
     // If the update is impossible, the Java we already have is better than nothing.
     // Whatever goes wrong, the Java we already have is better than nothing, and so is the
     // Java of an installed launcher: the player never has to delete anything.
-    let java = match (update, current, system::find_launcher_java(store).filter(|_| use_system)) {
+    let mut java = match (update, current, system::find_launcher_java(store).filter(|_| use_system)) {
         (Ok(java), _, _) => java,
         (Err(e), Some(java), system) if !skip_failed_java && (!reinstall || system.is_none()) => {
             system::log(store, &format!("Java update failed, using the installed one: {e:#}"));
@@ -334,8 +334,9 @@ pub(crate) fn update_and_spawn(
     // Java that cannot even be started is downloaded again next time. If that does not help,
     // the Java of an installed launcher is the way out.
     let system = system::find_launcher_java(store).filter(|_| use_system);
-    match spawn_launcher(&java.java_home, system.as_ref(), &log, ours_failed) {
+    match spawn_installed_launcher(&java.java_home, system.as_ref(), &log, ours_failed) {
         Ok(_) => {
+            java.commit_previous();
             // A newly installed runtime has now started successfully. Do not let an old
             // failure marker make the next start distrust this working installation.
             clear_failure(store);
@@ -343,9 +344,32 @@ pub(crate) fn update_and_spawn(
         }
         Err(e) => {
             system::log(store, &format!("The launcher could not be started with the Java in {}: {e:#}", java.java_home.display()));
-            remember_failure(store, &java);
-            // Nothing of ours stays behind that could not be used: the folder goes too.
-            runner::remove_java_in_use(store, &java.java_home);
+            if java.has_previous() {
+                match java.rollback_previous(store) {
+                    Some(_) => {
+                        system::log(store, "The new Java could not be started; restored the previous installation");
+                        // The new runtime is gone. Restore the marker state that belonged to
+                        // the predecessor instead of leaving a marker for a different SHA.
+                        match failed_sha.as_deref() {
+                            Some(sha) => {
+                                let _ = safe_fs::write(&store.join(FAILED_FILE), sha.as_bytes());
+                            }
+                            None => clear_failure(store),
+                        }
+                    }
+                    None => {
+                        // A locked or otherwise unrestorable replacement must not be followed
+                        // by a new manifest write: that could make the old manifest name it.
+                        // Remember only the failed SHA and leave the on-disk state for retry.
+                        system::log(store, "Could not restore the previous Java; the failed runtime will be retried");
+                        let _ = safe_fs::write(&store.join(FAILED_FILE), java.manifest.sha256.as_bytes());
+                    }
+                }
+            } else {
+                remember_failure(store, &java);
+                // Nothing of ours stays behind that could not be used: the folder goes too.
+                runner::remove_java_in_use(store, &java.java_home);
+            }
             if let Some(system) = &system {
                 system::log(store, &format!("{e:#}. Trying the Java in {}", system.java_home.display()));
                 if let Err(fallback) = launch_with_system_java(store, system, true, started, min_time, report) {
@@ -439,6 +463,7 @@ fn launch_with_system_java(
                 install::Installed {
                     manifest: remembered.manifest,
                     java_home,
+                    previous: None,
                 }
             })
         })
@@ -485,6 +510,7 @@ fn launch_with_existing_java(
                     &install::Installed {
                         manifest,
                         java_home: java_home.to_path_buf(),
+                        previous: None,
                     },
                 );
                 runner::remove_java_in_use(store, java_home);

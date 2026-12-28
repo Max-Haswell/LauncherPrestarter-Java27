@@ -29,9 +29,74 @@ const PARTIAL_PREFIX: &str = "prestarter-download-";
 
 pub type Progress<'a> = dyn FnMut(u64, u64) + 'a;
 
+#[derive(Clone)]
+pub(crate) struct PreviousInstallation {
+    manifest: Manifest,
+    manifest_json: Option<Vec<u8>>,
+    original_root: PathBuf,
+    saved_root: PathBuf,
+}
+
 pub struct Installed {
     pub manifest: Manifest,
     pub java_home: PathBuf,
+    pub(crate) previous: Option<PreviousInstallation>,
+}
+
+impl Installed {
+    /// Whether this installation has a predecessor that must survive until the new Java starts.
+    pub fn has_previous(&self) -> bool {
+        self.previous.is_some()
+    }
+
+    /// Forget the predecessor after the replacement has started successfully.
+    pub fn commit_previous(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            // Never remove the runtime that was just started, including a macOS layout change.
+            if previous.saved_root.as_path() != java_root(&self.java_home) {
+                let _ = fs::remove_dir_all(previous.saved_root);
+            }
+        }
+    }
+
+    /// Remove the failed replacement and restore the predecessor and its ownership record.
+    /// The returned value is the restored runtime, suitable for a read-only fallback launch.
+    pub fn rollback_previous(&mut self, store: &Path) -> Option<Installed> {
+        let previous = self.previous.clone()?;
+        let new_root = java_root(&self.java_home).to_path_buf();
+        crate::runner::remove_java_in_use(store, &self.java_home);
+        // Do not restore over a runtime that could not be removed. In particular, a locked
+        // Windows directory must not make the old manifest name the new runtime.
+        if !path_is_absent(&new_root) {
+            return None;
+        }
+        if previous.saved_root != previous.original_root {
+            if !path_is_absent(&previous.original_root) {
+                return None;
+            }
+            fs::rename(&previous.saved_root, &previous.original_root).ok()?;
+        }
+        let java_home = java_home_in(&previous.original_root)?;
+        let manifest_path = store.join(CURRENT_FILE);
+        match &previous.manifest_json {
+            Some(json) => crate::safe_fs::write(&manifest_path, json).ok()?,
+            None => match fs::remove_file(&manifest_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            },
+        }
+        self.previous = None;
+        Some(Installed {
+            manifest: previous.manifest,
+            java_home,
+            previous: None,
+        })
+    }
+}
+
+fn path_is_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
 /// `updates/jre-<version without build number>-<platform>` inside the store.
@@ -59,7 +124,11 @@ pub fn installed(store: &Path) -> Option<Installed> {
     if java_home.join(UNFINISHED_FILE).exists() || root.join(UNFINISHED_FILE).exists() {
         return None;
     }
-    Some(Installed { manifest, java_home })
+    Some(Installed {
+        manifest,
+        java_home,
+        previous: None,
+    })
 }
 
 /// The last Java of this prestarter as its manifest remembers it, whether it is usable or not.
@@ -72,7 +141,11 @@ pub fn remembered(store: &Path) -> Option<Installed> {
     let json = crate::safe_fs::read(&store.join(CURRENT_FILE)).ok()?;
     let manifest: Manifest = serde_json::from_slice(&json).ok()?;
     manifest.validate().ok()?;
-    Some(Installed { java_home: java_dir(store, &manifest), manifest })
+    Some(Installed {
+        java_home: java_dir(store, &manifest),
+        manifest,
+        previous: None,
+    })
 }
 
 /// Forget the current installation so that it gets downloaded again.
@@ -94,6 +167,47 @@ pub fn install(
     on_download: &mut Progress,
     on_extract: &mut Progress,
 ) -> Result<Installed> {
+    install_impl(
+        store,
+        base_urls,
+        manifest,
+        allow_pending,
+        on_download,
+        on_extract,
+        false,
+    )
+}
+
+/// Install for a launch, retaining the previous owned runtime until that launch succeeds.
+/// The caller must commit or roll back the returned installation.
+pub fn install_for_launch(
+    store: &Path,
+    base_urls: &[&str],
+    manifest: &Manifest,
+    allow_pending: bool,
+    on_download: &mut Progress,
+    on_extract: &mut Progress,
+) -> Result<Installed> {
+    install_impl(
+        store,
+        base_urls,
+        manifest,
+        allow_pending,
+        on_download,
+        on_extract,
+        true,
+    )
+}
+
+fn install_impl(
+    store: &Path,
+    base_urls: &[&str],
+    manifest: &Manifest,
+    allow_pending: bool,
+    on_download: &mut Progress,
+    on_extract: &mut Progress,
+    preserve_previous: bool,
+) -> Result<Installed> {
     // `fetch_manifest` validates network input already, but this function is also used by
     // publishing and tests directly. Never move files before rejecting an invalid manifest.
     manifest.validate()?;
@@ -101,6 +215,9 @@ pub fn install(
     // Remember the previous installation before the new manifest is written. A stray Java
     // folder without this manifest is not ours and must never be removed here.
     let previous = installed(store);
+    let previous_manifest_json = previous
+        .as_ref()
+        .and_then(|_| crate::safe_fs::read(&store.join(CURRENT_FILE)).ok());
     // Keep the ownership record from before the new manifest is written. It is
     // needed to distinguish our replaced directory from an unrelated stale one.
     let owned_before = remembered(store);
@@ -126,26 +243,62 @@ pub fn install(
     let result = install_from(store, &temp, base_urls, manifest, allow_pending, on_download, on_extract);
     let _ = fs::remove_dir_all(&temp);
     match result {
-        Ok(installed) => {
+        Ok(mut installed) => {
             let _ = fs::remove_file(&archive);
             // Other builds' `.part` files are resumable downloads and must survive.
-            // Remove a replacement directory only when the pre-install manifest proves
-            // that this Prestarter owned the runtime moved into it.
             let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
             let target = java_dir(store, manifest);
-            if owned_before
-                .as_ref()
-                .is_some_and(|old| old.java_home.as_path() == target.as_path())
-            {
-                let _ = fs::remove_dir_all(replaced);
-            }
-            // A newer build replaces only Java that this prestarter installed itself. If the
-            // old folder is still in use, removal fails and it is left for the next cleanup.
-            if let Some(previous) = previous {
-                // Compare installation roots, not just `Contents/Home`: changing layouts must
-                // never cause the newly installed runtime to be removed as its predecessor.
-                if java_root(&previous.java_home) != java_root(&installed.java_home) {
-                    let _ = fs::remove_dir_all(java_root(&previous.java_home));
+            if preserve_previous {
+                // Keep both possible locations of the predecessor: a different version stays
+                // in updates, while a same-name replacement is in `prestarter-replaced-*`.
+                installed.previous = previous.as_ref().and_then(|old| {
+                    let original_root = java_root(&old.java_home).to_path_buf();
+                    let saved_root = if original_root == java_root(&installed.java_home) {
+                        replaced.clone()
+                    } else {
+                        original_root.clone()
+                    };
+                    java_home_in(&saved_root)?;
+                    let manifest_json = match previous_manifest_json.clone() {
+                        Some(json) => Some(json),
+                        None => serde_json::to_string_pretty(&old.manifest)
+                            .ok()
+                            .map(String::into_bytes),
+                    };
+                    Some(PreviousInstallation {
+                        manifest: old.manifest.clone(),
+                        manifest_json,
+                        original_root,
+                        saved_root,
+                    })
+                });
+                // With no usable predecessor there is nothing to roll back to. Retain the
+                // old cleanup for an owned, damaged same-name directory without keeping a
+                // Java layout in a permanent replacement folder.
+                if previous.is_none()
+                    && owned_before
+                        .as_ref()
+                        .is_some_and(|old| old.java_home.as_path() == target.as_path())
+                {
+                    let _ = fs::remove_dir_all(&replaced);
+                }
+            } else {
+                // Remove a replacement directory only when the pre-install manifest proves
+                // that this Prestarter owned the runtime moved into it.
+                if owned_before
+                    .as_ref()
+                    .is_some_and(|old| old.java_home.as_path() == target.as_path())
+                {
+                    let _ = fs::remove_dir_all(&replaced);
+                }
+                // A newer build replaces only Java that this prestarter installed itself. If the
+                // old folder is still in use, removal fails and it is left for the next cleanup.
+                if let Some(previous) = previous {
+                    // Compare installation roots, not just `Contents/Home`: changing layouts must
+                    // never cause the newly installed runtime to be removed as its predecessor.
+                    if java_root(&previous.java_home) != java_root(&installed.java_home) {
+                        let _ = fs::remove_dir_all(java_root(&previous.java_home));
+                    }
                 }
             }
             Ok(installed)
@@ -228,7 +381,7 @@ fn install_from(
     // Keep the old manifest as well: a later error must not leave the new manifest naming a
     // runtime which has already been rolled back.
     let manifest_path = store.join(CURRENT_FILE);
-    let previous_manifest = fs::read(&manifest_path).ok();
+    let previous_manifest = crate::safe_fs::read(&manifest_path).ok();
     let pending = temp.join(CURRENT_FILE);
     let mut manifest_committed = false;
     let committed = (|| -> Result<Installed> {
