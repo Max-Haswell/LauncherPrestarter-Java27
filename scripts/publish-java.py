@@ -146,7 +146,16 @@ def release_asset(release, platform):
     algorithm, _, expected = (asset.get("digest") or "").partition(":")
     if algorithm != "sha256":
         sys.exit(f"GitHub did not publish a SHA-256 for {asset_name}")
-    return asset, asset_name, expected
+    if len(expected) != 64 or any(character not in "0123456789abcdefABCDEF" for character in expected):
+        sys.exit(f"GitHub published an invalid SHA-256 for {asset_name}")
+    size = asset.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        sys.exit(f"GitHub published an invalid size for {asset_name}")
+    url = asset.get("browser_download_url")
+    parsed = urllib.parse.urlparse(url) if isinstance(url, str) else None
+    if parsed is None or parsed.scheme != "https" or not parsed.netloc:
+        sys.exit(f"GitHub published an unsafe download URL for {asset_name}")
+    return asset, asset_name, expected.lower()
 
 
 def publish(release, platform, output):

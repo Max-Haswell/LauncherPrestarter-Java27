@@ -280,6 +280,45 @@ class PublishJavaTests(unittest.TestCase):
 
             self.assertEqual(list(output.iterdir()), [])
 
+    def test_invalid_later_asset_metadata_does_not_publish_an_earlier_platform(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "published"
+            body = b"archive"
+            tag = "27.0.1.1"
+            linux = "linux-amd64"
+            windows = "windows-amd64"
+            release = {
+                "tag_name": tag,
+                "assets": [
+                    {
+                        "name": f"bellsoft-jre{tag}-{linux}-full.tar.gz",
+                        "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                        "size": len(body),
+                        "browser_download_url": "https://example.test/linux",
+                    },
+                    {
+                        "name": f"bellsoft-jre{tag}-{windows}-full.zip",
+                        "digest": "sha256:not-a-digest",
+                        "size": len(body),
+                        "browser_download_url": "https://example.test/windows",
+                    },
+                ],
+            }
+            argv = [
+                "publish-java.py", str(output),
+                "--platform", linux, "--platform", windows,
+            ]
+            with (
+                patch.object(publish_java, "find_release", return_value=release),
+                patch.object(publish_java, "open_url", side_effect=lambda _: io.BytesIO(body)) as download,
+                patch.object(sys, "argv", argv),
+            ):
+                with self.assertRaises(SystemExit):
+                    publish_java.main()
+
+            download.assert_not_called()
+            self.assertEqual(list(output.iterdir()), [])
+
     def test_folder_publish_does_not_follow_an_archive_part_symlink(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
