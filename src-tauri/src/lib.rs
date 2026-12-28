@@ -192,15 +192,19 @@ pub(crate) fn update_and_spawn(
     // A Java of this prestarter that did not start the launcher the last time is never used again,
     // whatever the server offers: the game starts with the Java of the launcher instead.
     let failed_sha = failed_sha256(store);
-    let ours_failed = failed_sha.is_some();
+    let remembered = install::remembered(store);
     // The marker and manifest together identify the failed owned runtime. This remains
     // useful when the runtime is locked or marked unfinished and `installed` returns None.
-    let failed_root = install::remembered(store).and_then(|java| {
+    let failed_root = remembered.as_ref().and_then(|java| {
         failed_sha
             .as_ref()
             .is_some_and(|sha| sha.eq_ignore_ascii_case(&java.manifest.sha256))
-            .then_some(java.java_home)
+            .then(|| java.java_home.clone())
     });
+    // A marker for a different installation must not force a fallback for a healthy current
+    // installation. Keep the marker for a possible later return to that installation; without
+    // a manifest there is no safe way to establish ownership, so retain the conservative behavior.
+    let ours_failed = failed_root.is_some() || (failed_sha.is_some() && remembered.is_none());
     let skip_failed_java = failed_root.is_some();
     let is_failed_java = |java_home: &Path| {
         failed_root

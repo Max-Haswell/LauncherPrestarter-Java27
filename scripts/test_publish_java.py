@@ -63,7 +63,7 @@ class PublishJavaTests(unittest.TestCase):
                 self.assertTrue(link.issym())
                 self.assertEqual(link.linkname, "bin/java")
 
-    def test_folder_archive_filename_does_not_contain_plus(self):
+    def test_folder_archive_filename_contains_the_full_checksum(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "jre"
@@ -84,7 +84,13 @@ class PublishJavaTests(unittest.TestCase):
             self.assertEqual(manifest["version"], "27.0.1.1+5")
             self.assertIn("27.0.1.1_5", manifest["filename"])
             self.assertNotIn("+", manifest["filename"])
-            self.assertTrue((output / manifest["filename"]).is_file())
+            archive = output / manifest["filename"]
+            self.assertTrue(archive.is_file())
+            # The name must identify the complete archive, not just an eight-character prefix.
+            self.assertEqual(
+                manifest["filename"],
+                f"jre-27.0.1.1_5-linux-amd64-{hashlib.sha256(archive.read_bytes()).hexdigest()}.tar.gz",
+            )
 
     def test_java_version_cannot_escape_the_output_folder(self):
         with tempfile.TemporaryDirectory() as temporary:

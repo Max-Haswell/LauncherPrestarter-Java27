@@ -684,6 +684,31 @@ fn successful_reinstall_forgets_the_previous_failure() {
 }
 
 #[test]
+fn failure_of_an_older_java_does_not_override_a_new_installation() {
+    let s = Scene::new("stale-failure-new-installation");
+    let _old = s.failed_java_of_ours("27.0.0.1");
+    let current = s.our_java("27.0.1.1");
+    let system_program = s.system_java("27.0.2");
+    // The current manifest belongs to a newer installation, while the marker describes another
+    // archive. It must not make the current installation look failed or force the system fallback.
+    fs::write(
+        s.store.join("prestarter-own-java-failed"),
+        sha256_of(&tar_gz("jre/bin/other")),
+    )
+    .unwrap();
+    s.offer("27.0.1.1", false);
+
+    s.start(false, false, true).unwrap();
+
+    assert!(s.command().starts_with(&s.program(&current)), "{}", s.command());
+    assert!(!s.command().starts_with(&system_program), "{}", s.command());
+    assert!(
+        !s.store.join("prestarter-own-java-failed").exists(),
+        "the successful current installation clears the stale marker"
+    );
+}
+
+#[test]
 fn read_only_success_keeps_the_failure_of_a_different_owned_java() {
     let s = Scene::new("existing-after-failure");
     let failed = s.failed_java_of_ours("27.0.0.1");

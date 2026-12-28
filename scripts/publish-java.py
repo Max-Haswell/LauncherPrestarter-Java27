@@ -313,10 +313,12 @@ def publish_folder(folder, output, platform=None):
             while chunk := file.read(1024 * 1024):
                 digest.update(chunk)
         sha256, size = digest.hexdigest(), os.path.getsize(temporary)
-        # The checksum in the name keeps players on the old manifest from getting a different file.
-        # Keep '+' out of URLs, as in the downloaded-asset publisher above.
+        # The complete checksum in the name keeps players on the old manifest from getting a
+        # different file. Keep '+' out of URLs, as in the downloaded-asset publisher above.
+        # Do not shorten this digest: two archives with the same short prefix would otherwise
+        # share a filename while their manifests and contents disagree.
         filename_version = version.replace("+", "_")
-        filename = f"jre-{filename_version}-{platform}-{sha256[:8]}.{extension}"
+        filename = f"jre-{filename_version}-{platform}-{sha256}.{extension}"
         os.replace(temporary, os.path.join(output, filename))
     except ValueError as error:
         remove_if_exists(temporary)
