@@ -21,7 +21,7 @@ export function initialLanguage(): Language {
     } catch {
         // A restricted WebView can disable storage; the shared language file still works.
     }
-    return languages.find((code) => code === saved) ?? (navigator.language.startsWith("ru") ? "ru" : "en");
+    return languages.find((code) => code === saved) ?? (navigator.language.toLowerCase().startsWith("ru") ? "ru" : "en");
 }
 
 export function saveLanguage(language: Language) {

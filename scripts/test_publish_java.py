@@ -64,6 +64,31 @@ class PublishJavaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish_java.find_release("27.0.1.1")
 
+    def test_release_list_bound_allows_github_asset_payloads(self):
+        releases = [{"tag_name": "27.0.1.1+5", "draft": False, "prerelease": False}]
+        # More than the old 4 MiB limit, with leading whitespace so this remains valid JSON.
+        payload = b" " * (4 * 1024 * 1024) + json.dumps(releases).encode()
+        with patch.object(publish_java, "open_url", return_value=io.BytesIO(payload)) as request:
+            self.assertEqual(publish_java.find_release(None)["tag_name"], "27.0.1.1+5")
+        self.assertIn("per_page=100", request.call_args.args[0])
+
+    def test_automatic_release_compares_base_before_build(self):
+        releases = [
+            {"tag_name": tag, "draft": False, "prerelease": False}
+            for tag in ("27+36", "27.0.1+11", "27.0.1.1+5")
+        ]
+        with patch.object(publish_java, "open_url", return_value=io.BytesIO(json.dumps(releases).encode())):
+            self.assertEqual(publish_java.find_release(None)["tag_name"], "27.0.1.1+5")
+
+    def test_automatic_release_skips_invalid_and_qualified_tags(self):
+        releases = [
+            {"tag_name": "27.999..", "draft": False, "prerelease": False},
+            {"tag_name": "27.0.1.1-beta+99", "draft": False, "prerelease": False},
+            {"tag_name": "27.0.1.1+5", "draft": False, "prerelease": False},
+        ]
+        with patch.object(publish_java, "open_url", return_value=io.BytesIO(json.dumps(releases).encode())):
+            self.assertEqual(publish_java.find_release(None)["tag_name"], "27.0.1.1+5")
+
     def test_folder_publish_rejects_a_symlinked_source_root(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -103,6 +128,45 @@ class PublishJavaTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     publish_java.make_archive(str(source), str(archive), extension)
                 self.assertFalse(archive.exists())
+
+    def test_archives_reject_hard_links_outside_the_java_folder(self):
+        for extension in ("zip", "tar.gz"):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / "jre"
+                (source / "bin").mkdir(parents=True)
+                (source / "bin" / "java").write_bytes(b"java")
+                outside = root / "outside.txt"
+                outside.write_text("must not be published", encoding="utf-8")
+                try:
+                    os.link(outside, source / "leak.txt")
+                except OSError as error:
+                    self.skipTest(f"hard links are unavailable: {error}")
+                archive = root / f"archive.{extension}"
+
+                with self.assertRaises(ValueError):
+                    publish_java.make_archive(str(source), str(archive), extension)
+                self.assertFalse(archive.exists())
+                self.assertEqual(outside.read_text(encoding="utf-8"), "must not be published")
+
+    def test_archive_output_hard_link_is_not_truncated(self):
+        for extension in ("zip", "tar.gz"):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / "jre"
+                (source / "bin").mkdir(parents=True)
+                (source / "bin" / "java").write_bytes(b"java")
+                outside = root / "outside.txt"
+                outside.write_bytes(b"keep")
+                archive = root / f"archive.{extension}"
+                try:
+                    os.link(outside, archive)
+                except OSError as error:
+                    self.skipTest(f"hard links are unavailable: {error}")
+
+                with self.assertRaises(ValueError):
+                    publish_java.make_archive(str(source), str(archive), extension)
+                self.assertEqual(outside.read_bytes(), b"keep")
 
     def test_tar_keeps_a_relative_link_inside_the_java_folder(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -213,6 +277,16 @@ class PublishJavaTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 publish_java.publish_folder(str(source), str(source / "published"), "linux-amd64")
             self.assertFalse((source / "published").exists())
+
+    def test_from_folder_allows_different_windows_drives(self):
+        argv = ["publish-java.py", "D:/published", "--from-folder", "C:/jre"]
+        with (
+            patch.object(publish_java.os.path, "commonpath", side_effect=ValueError("different drives")),
+            patch.object(publish_java, "publish_folder") as publish,
+            patch.object(sys, "argv", argv),
+        ):
+            publish_java.main()
+        publish.assert_called_once()
 
     def test_folder_archive_filename_contains_the_full_checksum(self):
         with tempfile.TemporaryDirectory() as temporary:

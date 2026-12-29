@@ -99,6 +99,45 @@ class SignJavaTests(unittest.TestCase):
                 sign_java.sign(published_key, published)
             self.assertIn("inside the published folder", str(error.exception))
 
+    def test_hard_linked_private_key_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            published = root / "published"
+            published.mkdir()
+            (published / "windows.json").write_bytes(b"{}")
+            private = root / "private.key"
+            private.write_bytes(b"private")
+            try:
+                os.link(private, published / "key")
+            except OSError as error:
+                self.skipTest(f"hard links are unavailable: {error}")
+
+            with patch.object(sign_java, "crypto", side_effect=fake_crypto):
+                with self.assertRaises(SystemExit):
+                    sign_java.sign(private, published)
+            self.assertFalse((published / "windows.json.sig").exists())
+
+    def test_hard_linked_manifest_is_rejected_before_any_signature_is_written(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            published = root / "published"
+            published.mkdir()
+            (published / "a.json").write_bytes(b"{}")
+            key = root / "private.key"
+            key.write_bytes(b"key")
+            outside = root / "outside.json"
+            outside.write_bytes(b"{}")
+            try:
+                os.link(outside, published / "b.json")
+            except OSError as error:
+                self.skipTest(f"hard links are unavailable: {error}")
+
+            with patch.object(sign_java, "crypto", side_effect=fake_crypto):
+                with self.assertRaises(SystemExit):
+                    sign_java.sign(key, published)
+            self.assertFalse((published / "a.json.sig").exists())
+            self.assertFalse((published / "b.json.sig").exists())
+
     def test_signature_symlink_is_replaced_without_overwriting_its_target(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -30,8 +30,9 @@ import urllib.request
 import zipfile
 
 FEATURE = 27
-# GitHub's release list can contain many assets, while Java metadata and signatures are small.
-MAX_API_JSON_BYTES = 4 * 1024 * 1024
+# GitHub includes every asset in a release-list response. BellSoft currently returns tens of
+# megabytes for 100 releases, so keep a generous hard bound instead of rejecting the real API.
+MAX_API_JSON_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 64 * 1024
 API = "https://api.github.com/repos/bell-sw/Liberica/releases"
 PLATFORMS = {
@@ -81,7 +82,21 @@ def read_json(response, limit, description):
 
 
 def version_key(tag):
-    return [int(part) for part in re.findall(r"\d+", tag)]
+    """Return a stable release's numeric base and build as a comparable key.
+
+    Build metadata is not another component of the Java base version: ``27+36`` is older than
+    ``27.0.1+11``, and ``27.0.1+11`` is older than ``27.0.1.1+5``. Qualified tags are deliberately
+    excluded from automatic selection; an explicit ``--version`` can still publish them.
+    """
+    match = re.fullmatch(
+        r"(?P<base>\d+(?:\.\d+)*)(?:[._+-](?P<build>\d+))?",
+        tag,
+    )
+    if match is None:
+        return None
+    base = tuple(int(part) for part in match.group("base").split("."))
+    build = int(match.group("build")) if match.group("build") is not None else -1
+    return base, build
 
 
 def valid_java_version(version):
@@ -103,14 +118,20 @@ def find_release(version):
         with open_url(f"{API}/tags/{urllib.parse.quote(version, safe='')}") as response:
             release = read_json(response, MAX_API_JSON_BYTES, "GitHub release response")
     else:
-        with open_url(f"{API}?per_page=30") as response:
-            releases = [
-                r for r in read_json(response, MAX_API_JSON_BYTES, "GitHub releases response")
-                if not r["draft"] and not r["prerelease"] and version_key(r["tag_name"])[:1] == [FEATURE]
-            ]
-        if not releases:
+        with open_url(f"{API}?per_page=100") as response:
+            candidates = []
+            for release in read_json(response, MAX_API_JSON_BYTES, "GitHub releases response"):
+                if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+                    continue
+                tag = release.get("tag_name")
+                if not valid_java_version(tag):
+                    continue
+                key = version_key(tag)
+                if key is not None and key[0][0] == FEATURE:
+                    candidates.append((key, release))
+        if not candidates:
             sys.exit(f"No Java {FEATURE} release found, pass --version")
-        release = max(releases, key=lambda r: version_key(r["tag_name"]))
+        release = max(candidates, key=lambda item: item[0])[1]
     if not valid_java_version(release["tag_name"]):
         sys.exit(f"{release['tag_name']} is not a valid Java {FEATURE} version")
     return release
@@ -288,14 +309,25 @@ def folder_platform(properties):
     return platform
 
 
+def validate_archive_destination(path):
+    """Reject an existing output that could alias another directory entry."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+        raise ValueError(f"Refusing to overwrite a non-regular or hard-linked archive: {path}")
+
+
 def validate_source_tree(folder, extension):
     """Reject links and special files that could publish data outside the Java folder.
 
     ZIP files are written as regular files by this project, so a symlink would silently copy
     its target (including a target outside `folder`). Tar keeps links, but an absolute or
     escaping link is not portable to the extraction directory. Internal relative tar links
-    remain supported for normal Java layouts. FIFOs, devices and sockets are never valid
-    Java payload and must be rejected instead of being archived or opened.
+    remain supported for normal Java layouts. Hard links can alias a file outside the source
+    just as surely as a symlink, so they are rejected too. FIFOs, devices and sockets are never
+    valid Java payload and must be rejected instead of being archived or opened.
     """
     folder = os.path.normpath(os.fspath(folder))
     try:
@@ -321,6 +353,8 @@ def validate_source_tree(folder, extension):
                     inside = False
                 if not inside:
                     raise ValueError(f"Symbolic link points outside the Java folder: {path} -> {target}")
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                raise ValueError(f"Hard-linked files are not supported in Java archives: {path}")
             elif not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 raise ValueError(f"Special files are not supported in Java archives: {path}")
 
@@ -329,8 +363,7 @@ def make_archive(folder, path, extension):
     """Pack the folder under a single `jre/` directory. Unchanged files give identical archives."""
     if extension not in ("zip", "tar.gz"):
         raise ValueError(f"Unsupported archive extension: {extension}")
-    if os.path.islink(path):
-        raise ValueError(f"Refusing to overwrite a symbolic link: {path}")
+    validate_archive_destination(path)
     folder_real = os.path.realpath(folder)
     path_real = os.path.realpath(path)
     try:
@@ -464,7 +497,12 @@ def main():
         if args.version or len(args.platform or []) > 1:
             parser.error("--from-folder publishes one Java: no --version, at most one --platform")
         output, source = os.path.realpath(args.output), os.path.realpath(args.from_folder)
-        if os.path.commonpath([output, source]) == source:
+        try:
+            output_inside_source = os.path.commonpath([output, source]) == source
+        except ValueError:
+            # Different Windows drives have no common path and cannot contain one another.
+            output_inside_source = False
+        if output_inside_source:
             parser.error("the output folder must be outside the Java folder")
         publish_folder(args.from_folder, args.output, (args.platform or [None])[0])
         return

@@ -53,6 +53,13 @@ def read_bounded(path, limit, description):
     return data
 
 
+def require_unlinked_regular(path, description):
+    """Require a regular file with no other hard link to the same inode."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+        raise OSError(f"{description} must be a regular file without hard links: {path}")
+
+
 def stage_output(path, data):
     """Write a complete output beside path, without replacing path yet."""
     path = pathlib.Path(path)
@@ -184,6 +191,10 @@ def key_is_inside_folder(key_path, folder):
 def sign(key_path, folder):
     if key_is_inside_folder(key_path, folder):
         sys.exit("The private key is inside the published folder. Move it away first")
+    try:
+        require_unlinked_regular(key_path, "Private key")
+    except OSError as error:
+        sys.exit(str(error))
     manifests = sorted(folder.glob("*.json"))
     if not manifests:
         sys.exit(f"No manifests (*.json) in {folder}")
@@ -196,6 +207,7 @@ def sign(key_path, folder):
         if manifest.is_symlink() or not manifest.is_file():
             sys.exit(f"Refusing to sign a manifest that is not a regular file: {manifest}")
         try:
+            require_unlinked_regular(manifest, "Manifest")
             sources.append((manifest, read_bounded(manifest, MAX_MANIFEST_BYTES, "Manifest")))
         except OSError as error:
             sys.exit(f"Cannot read manifest {manifest}: {error}")
