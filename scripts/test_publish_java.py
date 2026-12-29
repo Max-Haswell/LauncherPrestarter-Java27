@@ -4,8 +4,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import tarfile
 import tempfile
+import zipfile
 import unittest
 import sys
 from pathlib import Path
@@ -74,6 +76,26 @@ class PublishJavaTests(unittest.TestCase):
                 link = packed.getmember("jre/link")
                 self.assertTrue(link.issym())
                 self.assertEqual(link.linkname, "bin/java")
+
+    def test_zip_keeps_empty_directories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "jre"
+            (source / "bin").mkdir(parents=True)
+            (source / "bin" / "java").write_bytes(b"java")
+            (source / "empty" / "nested").mkdir(parents=True)
+            archive = root / "archive.zip"
+
+            publish_java.make_archive(str(source), str(archive), "zip")
+
+            with zipfile.ZipFile(archive) as packed:
+                self.assertIn("jre/empty/", packed.namelist())
+                self.assertIn("jre/empty/nested/", packed.namelist())
+
+            first = archive.read_bytes()
+            os.utime(source / "empty", (1, 1))
+            publish_java.make_archive(str(source), str(archive), "zip")
+            self.assertEqual(archive.read_bytes(), first, "directory mtimes must not change the archive")
 
     def test_folder_archive_filename_contains_the_full_checksum(self):
         with tempfile.TemporaryDirectory() as temporary:

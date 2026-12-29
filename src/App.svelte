@@ -8,6 +8,7 @@
     import { version } from "../package.json";
     import logo from "$lib/assets/images/logo.png";
     import ProgressBar from "$lib/components/ui/ProgressBar.svelte";
+    import { updateDownloadSpeed, type DownloadSample } from "$lib/download-speed";
     import {
         canReinstall,
         canStartOver,
@@ -52,8 +53,9 @@
     let downloaded = $state<{ done: number; total: number; speed: number } | null>(null);
     let error = $state("");
 
-    // Download speed, averaged over at least half a second
-    let sample = { time: 0, bytes: 0 };
+    // Download speed, averaged over at least half a second. The first payload is only a baseline:
+    // a resumed download may already contain most of the archive.
+    let sample: DownloadSample | null = null;
     let speed = 0;
 
     // The HTTP library repeats the address at the end of its messages
@@ -67,7 +69,7 @@
 
     /** Seconds until the download ends, as a short text. */
     function timeLeft({ done, total, speed }: { done: number; total: number; speed: number }) {
-        const seconds = Math.ceil((total - done) / (speed * 1_000_000));
+        const seconds = Math.ceil(Math.max(0, total - done) / (speed * 1_000_000));
         return seconds < 90 ? `${seconds} ${t.seconds}` : `${Math.ceil(seconds / 60)} ${t.minutes}`;
     }
 
@@ -89,7 +91,7 @@
         downloaded = null;
         error = "";
         speed = 0;
-        sample = { time: performance.now(), bytes: 0 };
+        sample = null;
         try {
             await invoke("start_download", { reinstall, fresh, useSystem: true, onlyInstalled });
         } catch (e) {
@@ -110,11 +112,9 @@
         };
         try {
             await add(listen<{ downloaded: number; total: number }>("download-progress", ({ payload }) => {
-                const seconds = (performance.now() - sample.time) / 1000;
-                if (seconds >= 0.5) {
-                    speed = (payload.downloaded - sample.bytes) / seconds / 1_000_000;
-                    sample = { time: performance.now(), bytes: payload.downloaded };
-                }
+                const update = updateDownloadSpeed(sample, speed, payload.downloaded, performance.now());
+                sample = update.sample;
+                speed = update.speed;
                 stage = "download";
                 percent = toPercent(payload.downloaded, payload.total);
                 downloaded = { done: payload.downloaded, total: payload.total, speed };

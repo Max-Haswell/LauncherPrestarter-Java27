@@ -7,7 +7,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "check:types": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && node scripts/check-errors.mjs",
+    "check:types": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && node scripts/check-errors.mjs && node scripts/check-download-speed.mjs",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri"
   },

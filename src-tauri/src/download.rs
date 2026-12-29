@@ -245,6 +245,16 @@ pub const DAMAGED: &str = "Checksum mismatch: the downloaded Java archive is dam
 /// Whether the file on disk is the archive of the manifest: its size and its SHA-256.
 pub fn verify_file(path: &Path, manifest: &Manifest) -> Result<()> {
     let mut file = crate::safe_fs::open_read(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    verify_file_handle(&mut file, manifest)
+}
+
+/// Verify an already opened archive without closing or reopening it.
+///
+/// The caller must rewind the file before passing it to an archive reader. Keeping the same
+/// descriptor for verification and extraction prevents a path replacement between those two
+/// operations from substituting different, unverified bytes.
+pub(crate) fn verify_file_handle(file: &mut File, manifest: &Manifest) -> Result<()> {
+    file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     let mut size: u64 = 0;

@@ -10,8 +10,12 @@ Keep the private key outside of `updates`: LaunchServer publishes everything the
 import argparse
 import os
 import pathlib
+import stat
 import sys
 import tempfile
+
+
+MAX_SIGNATURE_BYTES = 4096
 
 
 def crypto():
@@ -38,8 +42,8 @@ def close_fd(fd):
         pass
 
 
-def write_atomically(path, data):
-    """Replace path without following a pre-existing symbolic link."""
+def stage_output(path, data):
+    """Write a complete output beside path, without replacing path yet."""
     path = pathlib.Path(path)
     fd, temporary = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
@@ -57,6 +61,19 @@ def write_atomically(path, data):
             raise
         with file:
             file.write(data)
+    except BaseException:
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+    return temporary
+
+
+def write_atomically(path, data):
+    """Replace path without following a pre-existing symbolic link."""
+    temporary = stage_output(path, data)
+    try:
         os.replace(temporary, path)
     except BaseException:
         try:
@@ -64,6 +81,46 @@ def write_atomically(path, data):
         except FileNotFoundError:
             pass
         raise
+
+
+def signature_state(path):
+    """Remember a directory entry so a multi-file signing failure can be undone."""
+    path = pathlib.Path(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return ("absent", None, None)
+    if stat.S_ISLNK(info.st_mode):
+        return ("symlink", os.readlink(path), None)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"Refusing to replace a non-file signature path: {path}")
+    with path.open("rb") as file:
+        contents = file.read(MAX_SIGNATURE_BYTES + 1)
+    if len(contents) > MAX_SIGNATURE_BYTES:
+        raise OSError(f"Refusing to read an oversized signature file: {path}")
+    return ("file", contents, stat.S_IMODE(info.st_mode))
+
+
+def restore_signature(path, state):
+    """Best-effort restoration of one signature after a later replace failed."""
+    kind, contents, mode = state
+    if kind == "absent":
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    if kind == "symlink":
+        # Do not follow a link while restoring it. The old target is restored as a link itself.
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        os.symlink(contents, path)
+        return
+    write_atomically(path, contents)
+    if mode is not None:
+        os.chmod(path, mode)
 
 
 def keygen(path):
@@ -131,20 +188,59 @@ def sign(key_path, folder):
             sources.append((manifest, manifest.read_bytes()))
         except OSError as error:
             sys.exit(f"Cannot read manifest {manifest}: {error}")
-    # Check every destination before the first write too. A directory or special file at a
-    # later `.sig` path must not leave earlier signatures refreshed while this one fails.
+    # Check and remember every destination before the first write. A directory, an unreadable
+    # file, or a special file at a later `.sig` path must not leave earlier signatures changed.
+    destinations = []
     for manifest in manifests:
         destination = pathlib.Path(f"{manifest}.sig")
-        if destination.exists() and not destination.is_file() and not destination.is_symlink():
-            sys.exit(f"Refusing to replace a non-file signature path: {destination}")
+        try:
+            old_state = signature_state(destination)
+        except OSError as error:
+            sys.exit(str(error))
+        destinations.append((manifest, destination, old_state))
     serialization, _ = crypto()
     key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-    # Finish all signing before the first write as well: a key failure must not leave a
-    # mixture of old and new signatures.
+    # Finish all signing and staging before the first replacement as well: a key, read, or
+    # disk failure must not leave a mixture of old and new signatures.
     signed = [(manifest, key.sign(data).hex().encode("ascii")) for manifest, data in sources]
-    for manifest, signature in signed:
-        # write_atomically replaces a stale `.sig` link itself instead of overwriting its target.
-        write_atomically(pathlib.Path(f"{manifest}.sig"), signature)
+    staged = []
+    try:
+        for (manifest, signature), (_, destination, old_state) in zip(signed, destinations):
+            staged.append((destination, old_state, stage_output(destination, signature)))
+    except BaseException:
+        for _, _, temporary in staged:
+            try:
+                os.remove(temporary)
+            except FileNotFoundError:
+                pass
+        raise
+
+    committed = []
+    try:
+        for item in staged:
+            destination, _, temporary = item
+            # os.replace replaces a stale `.sig` link itself instead of overwriting its target.
+            os.replace(temporary, destination)
+            committed.append(item)
+    except BaseException as error:
+        recovery_errors = []
+        for destination, old_state, _ in reversed(committed):
+            try:
+                restore_signature(destination, old_state)
+            except BaseException as recovery:
+                recovery_errors.append(f"{destination}: {recovery}")
+        for _, _, temporary in staged:
+            try:
+                os.remove(temporary)
+            except FileNotFoundError:
+                pass
+        if recovery_errors:
+            raise RuntimeError(
+                f"{error}; could not restore earlier signatures: {'; '.join(recovery_errors)}"
+            ) from error
+        raise
+
+    for manifest, _ in signed:
         print(f"Signed {manifest}")
 
 

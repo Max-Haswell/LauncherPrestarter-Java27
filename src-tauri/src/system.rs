@@ -73,7 +73,9 @@ pub fn lock_instance(store: &Path) -> Option<Option<File>> {
     if !crate::config::in_pretend_or_alone() || !crate::config::may_touch(store) {
         return Some(None);
     }
-    let _ = fs::create_dir_all(store);
+    if fs::create_dir_all(store).is_err() || !crate::safe_fs::is_regular_directory(store) {
+        return Some(None);
+    }
     let file = crate::safe_fs::open_instance_lock(&store.join(LOCK_FILE));
     match file {
         Ok(file) => match file.try_lock() {
@@ -808,6 +810,27 @@ mod tests {
         assert!(lock_instance(&store).is_some());
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_does_not_follow_a_symlinked_store() {
+        let _alone = crate::config::pretend_no_launcher();
+        let root = std::env::temp_dir().join(format!("prestarter-test-lock-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        let store = root.join("store-link");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &store).unwrap();
+        crate::config::pretend_folder_of_its_own(&store);
+
+        let result = lock_instance(&store);
+        let outside_lock = outside.join(LOCK_FILE).exists();
+
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(result, Some(None)), "a symlinked store must not acquire an instance lock");
+        assert!(!outside_lock, "the lock must not be created in the link target");
     }
 
     #[test]

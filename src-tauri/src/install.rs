@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use flate2::read::GzDecoder;
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use tar::Archive;
@@ -202,6 +202,13 @@ pub(crate) fn ensure_directory(path: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(path)
                 .with_context(|| format!("Cannot create folder {}", path.display()))?;
+            // create_dir_all may accept a directory that appeared while it was running.
+            // Recheck the final entry instead of trusting the earlier NotFound result.
+            let metadata = fs::symlink_metadata(path)
+                .with_context(|| format!("Cannot inspect folder {}", path.display()))?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                bail!("Path is not a regular directory: {}", path.display());
+            }
             Ok(())
         }
         Err(error) => Err(error).with_context(|| format!("Cannot inspect folder {}", path.display())),
@@ -444,14 +451,19 @@ fn install_from(
     download_file(base_urls, manifest, &archive, allow_pending, on_download)?;
 
     // Only an archive that is exactly the one of the manifest is ever unpacked or installed.
-    crate::download::verify_file(&archive, manifest)?;
+    // Verification and extraction share one descriptor: reopening the path here would allow a
+    // replaced regular file to bypass the checksum that was just verified.
+    let mut archive_file = crate::safe_fs::open_read(&archive)
+        .with_context(|| format!("Cannot read {}", archive.display()))?;
+    crate::download::verify_file_handle(&mut archive_file, manifest)?;
+    archive_file.seek(SeekFrom::Start(0))?;
 
     let unpacked = temp.join("unpacked");
     fs::create_dir(&unpacked)?;
     if manifest.filename.ends_with(".zip") {
-        extract_zip(&archive, &unpacked, on_extract)?;
+        extract_zip_from(&mut archive_file, &unpacked, on_extract)?;
     } else {
-        extract_tar_gz(&archive, &unpacked, on_extract)?;
+        extract_tar_gz_from(&mut archive_file, &unpacked, on_extract)?;
     }
 
     let Some(root) = java_archive_root(&unpacked)? else {
@@ -504,6 +516,11 @@ fn install_from(
         }
         remove_if_exists(&replaced)?;
     }
+    // Serialize before moving either directory. No error can then escape the post-rename
+    // transaction and bypass its rollback.
+    let pending_manifest = serde_json::to_string_pretty(manifest)?;
+    let manifest_path = store.join(CURRENT_FILE);
+    let pending = temp.join(CURRENT_FILE);
     if !path_is_absent(&target) {
         // A folder cannot be renamed while a game is running from it. Leaving it untouched is
         // safer than trying to install over it or deleting a runtime that another process uses.
@@ -523,29 +540,26 @@ fn install_from(
         };
     }
 
-    // Validate everything that can fail before committing the manifest. After the atomic
-    // rename there is no fallible operation left, so an error can never leave a new manifest
-    // naming a runtime that still needs to be rolled back.
-    let pending_manifest = serde_json::to_string_pretty(manifest)?;
-    let java_home = java_home_in(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
-    let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
-    if java_root(&java_home) != java_home.as_path() {
-        let _ = fs::remove_file(target.join(UNFINISHED_FILE));
-    }
-    if !path_is_absent(&java_home.join(UNFINISHED_FILE))
-        || (java_root(&java_home) != java_home.as_path() && !path_is_absent(&target.join(UNFINISHED_FILE)))
-    {
-        bail!("Java installation failed: the unfinished marker could not be removed");
-    }
-
-    let manifest_path = store.join(CURRENT_FILE);
-    let pending = temp.join(CURRENT_FILE);
+    // Everything that can fail after the directory rename belongs to this transaction. In
+    // particular, marker removal and validation must not return early through `?` and leave
+    // the new runtime at target while the old manifest still names the replaced runtime.
     let committed = (|| -> Result<Installed> {
+        let java_home = java_home_in(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
+        let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
+        if java_root(&java_home) != java_home.as_path() {
+            let _ = fs::remove_file(target.join(UNFINISHED_FILE));
+        }
+        if !path_is_absent(&java_home.join(UNFINISHED_FILE))
+            || (java_root(&java_home) != java_home.as_path() && !path_is_absent(&target.join(UNFINISHED_FILE)))
+        {
+            bail!("Java installation failed: the unfinished marker could not be removed");
+        }
+
         crate::safe_fs::write(&pending, pending_manifest.as_bytes())?;
         fs::rename(&pending, &manifest_path)?;
         Ok(Installed {
             manifest: manifest.clone(),
-            java_home: java_home.clone(),
+            java_home,
             previous: None,
         })
     })();
@@ -688,11 +702,19 @@ pub fn remove_temp_folders(store: &Path) {
         return;
     }
     for entry in entries_starting_with(store, TEMP_PREFIX) {
+        // read_dir on a symlink follows its target. Only a real directory is eligible for
+        // recursive cleanup; a link itself is unknown content and must be left alone.
+        if !crate::safe_fs::is_regular_directory(&entry) {
+            continue;
+        }
         if !has_java_bin(&entry) && directory_has_no_files(&entry) {
             let _ = fs::remove_dir_all(entry);
         }
     }
     for entry in entries_starting_with(store, REPLACED_PREFIX) {
+        if !crate::safe_fs::is_regular_directory(&entry) {
+            continue;
+        }
         if !has_java_bin(&entry) && directory_has_no_files(&entry) {
             let _ = fs::remove_dir_all(entry);
         }
@@ -709,9 +731,12 @@ fn entries_starting_with<'a>(store: &Path, prefix: &'a str) -> impl Iterator<Ite
 }
 
 fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<()> {
-    // Do not follow a link swapped in after the download verification. The archive has
-    // already been authenticated by its manifest checksum.
-    let mut zip = ZipArchive::new(crate::safe_fs::open_read(archive)?)?;
+    let mut file = crate::safe_fs::open_read(archive)?;
+    extract_zip_from(&mut file, dest, progress)
+}
+
+fn extract_zip_from(archive: &mut File, dest: &Path, progress: &mut Progress) -> Result<()> {
+    let mut zip = ZipArchive::new(archive)?;
     let total = zip.len() as u64;
 
     for i in 0..zip.len() {
@@ -813,9 +838,13 @@ fn validate_archive_links(dest: &Path) -> Result<()> {
 }
 
 fn extract_tar_gz(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<()> {
-    let file = crate::safe_fs::open_read(archive)?;
-    let total = file.metadata()?.len();
-    let reader = ProgressReader { inner: file, total, processed: 0, progress };
+    let mut file = crate::safe_fs::open_read(archive)?;
+    extract_tar_gz_from(&mut file, dest, progress)
+}
+
+fn extract_tar_gz_from(archive: &mut File, dest: &Path, progress: &mut Progress) -> Result<()> {
+    let total = archive.metadata()?.len();
+    let reader = ProgressReader { inner: archive, total, processed: 0, progress };
     let mut tar = Archive::new(GzDecoder::new(reader));
 
     for entry in tar.entries()? {
@@ -1143,6 +1172,29 @@ mod tests {
         fs::remove_dir_all(store).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_preserves_a_symlinked_temporary_folder() {
+        let (store, _alone) = temp_store("temp-link");
+        let outside = store.with_extension("outside");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link = store.join(format!("{TEMP_PREFIX}123"));
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        remove_temp_folders(&store);
+
+        let link_preserved = fs::symlink_metadata(&link)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let outside_preserved = outside.is_dir();
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&store).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+        assert!(link_preserved, "cleanup must not remove an unknown symlink entry");
+        assert!(outside_preserved, "cleanup must not follow a temporary-folder link");
+    }
+
     #[test]
     fn removes_leftover_folders_only() {
         let (store, _alone) = temp_store("leftovers");
@@ -1355,6 +1407,36 @@ mod tests {
         let error = result.unwrap_err();
         assert!(format!("{error:#}").contains("Not enough disk space"), "{error:#}");
         assert!(!extracted, "the ZIP entry must not be written after the space check fails");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_uses_the_verified_archive_descriptor() {
+        use std::io::Seek as _;
+
+        let root = std::env::temp_dir().join(format!("prestarter-test-verified-archive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let body = zip_with_java();
+        let archive = root.join("java.zip");
+        fs::write(&archive, &body).unwrap();
+        let manifest = manifest(&body);
+        let mut file = crate::safe_fs::open_read(&archive).unwrap();
+        crate::download::verify_file_handle(&mut file, &manifest).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        // Replacing the directory entry must not change the bytes of the verified descriptor.
+        let replacement = root.join("replacement.zip");
+        fs::write(&replacement, b"replacement").unwrap();
+        fs::rename(&replacement, &archive).unwrap();
+        let destination = root.join("unpacked");
+        fs::create_dir(&destination).unwrap();
+        let result = extract_zip_from(&mut file, &destination, &mut |_, _| {});
+        let extracted = destination.join("jre/bin/java").is_file();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_ok(), "the verified archive must remain readable: {result:?}");
+        assert!(extracted, "extraction must use the verified descriptor, not the replacement path");
     }
 
     #[test]

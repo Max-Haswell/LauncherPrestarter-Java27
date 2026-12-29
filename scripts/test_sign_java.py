@@ -156,6 +156,41 @@ class SignJavaTests(unittest.TestCase):
             self.assertFalse((published / "a.json.sig").exists())
             self.assertTrue((published / "b.json.sig").is_dir())
 
+    def test_late_replace_failure_restores_the_whole_signature_set(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            published = root / "published"
+            published.mkdir()
+            (published / "a.json").write_bytes(b"a")
+            (published / "b.json").write_bytes(b"b")
+            (published / "a.json.sig").write_bytes(b"old-a")
+            (published / "b.json.sig").write_bytes(b"old-b")
+            key = root / "private.key"
+            key.write_bytes(b"key")
+            real_replace = os.replace
+            calls = 0
+
+            def fail_second_replace(source, destination):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("injected late replace failure")
+                return real_replace(source, destination)
+
+            with (
+                patch.object(sign_java, "crypto", side_effect=fake_crypto),
+                patch.object(sign_java.os, "replace", side_effect=fail_second_replace),
+            ):
+                with self.assertRaises(OSError):
+                    sign_java.sign(key, published)
+
+            self.assertEqual((published / "a.json.sig").read_bytes(), b"old-a")
+            self.assertEqual((published / "b.json.sig").read_bytes(), b"old-b")
+            self.assertEqual(
+                sorted(path.name for path in published.iterdir() if path.name.endswith(".tmp")),
+                [],
+            )
+
     def test_fdopen_failure_closes_the_signature_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

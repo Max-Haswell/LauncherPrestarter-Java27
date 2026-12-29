@@ -414,6 +414,12 @@ fn ensure_writable_store_dir(dir: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir)
                 .map_err(|e| anyhow!("Cannot create folder {}: {e}", dir.display()))?;
+            // The path may have appeared as a link while create_dir_all was running.
+            let metadata = std::fs::symlink_metadata(dir)
+                .map_err(|e| anyhow!("Cannot inspect folder {}: {e}", dir.display()))?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(anyhow!("Store path is not a regular directory: {}", dir.display()));
+            }
         }
         Err(error) => return Err(anyhow!("Cannot inspect folder {}: {error}", dir.display())),
     }

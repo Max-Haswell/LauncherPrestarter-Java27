@@ -291,6 +291,15 @@ def make_archive(folder, path, extension):
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for root, dirs, files in os.walk(folder):
                 dirs.sort()
+                relative = os.path.relpath(root, folder)
+                if relative != ".":
+                    # Keep empty directories too, but do not copy the directory mtime: copying a
+                    # runtime can change it without changing any Java file or its checksum input.
+                    info = zipfile.ZipInfo("jre/" + relative.replace(os.sep, "/") + "/")
+                    info.create_system = 3
+                    info.compress_type = zipfile.ZIP_STORED
+                    info.external_attr = (0o40755 << 16) | 0x10
+                    archive.writestr(info, b"")
                 for name in sorted(files):
                     source = os.path.join(root, name)
                     archive.write(source, "jre/" + os.path.relpath(source, folder).replace(os.sep, "/"))
