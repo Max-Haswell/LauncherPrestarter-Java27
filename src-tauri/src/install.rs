@@ -1513,11 +1513,13 @@ mod tests {
     #[test]
     fn archive_with_root_and_nested_java_is_rejected() {
         let (store, _alone) = temp_store("archive-multiple-java");
-        fs::create_dir_all(store.join("bin")).unwrap();
-        fs::write(store.join("bin").join("java"), b"root java").unwrap();
+        let root_executable = crate::runner::java_executable_file(&store);
+        fs::create_dir_all(root_executable.parent().unwrap()).unwrap();
+        fs::write(root_executable, b"root java").unwrap();
         let nested = store.join("nested/jre");
-        fs::create_dir_all(nested.join("bin")).unwrap();
-        fs::write(nested.join("bin").join("java"), b"nested java").unwrap();
+        let nested_executable = crate::runner::java_executable_file(&nested);
+        fs::create_dir_all(nested_executable.parent().unwrap()).unwrap();
+        fs::write(nested_executable, b"nested java").unwrap();
 
         let error = java_archive_root(&store).unwrap_err();
         assert!(error.to_string().contains("multiple Java"), "{error}");
