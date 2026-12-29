@@ -58,6 +58,29 @@ def fake_crypto():
 
 
 class SignJavaTests(unittest.TestCase):
+    def test_control_files_have_a_hard_size_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "control"
+            path.write_bytes(b"1234")
+            self.assertEqual(sign_java.read_bounded(path, 4, "control"), b"1234")
+            path.write_bytes(b"12345")
+            with self.assertRaises(OSError):
+                sign_java.read_bounded(path, 4, "control")
+
+    def test_oversized_manifest_does_not_leave_a_signature(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            published = root / "published"
+            published.mkdir()
+            (published / "windows.json").write_bytes(b"x" * (sign_java.MAX_MANIFEST_BYTES + 1))
+            key = root / "private.key"
+            key.write_bytes(b"key")
+
+            with patch.object(sign_java, "crypto", side_effect=fake_crypto):
+                with self.assertRaises(SystemExit):
+                    sign_java.sign(key, published)
+            self.assertFalse((published / "windows.json.sig").exists())
+
     def test_key_inside_published_folder_is_rejected_through_symlink(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -452,6 +452,12 @@ fn own_java_name(name: &str) -> bool {
     })
 }
 
+/// Whether a directory entry name denotes Java 27, rather than merely starting with those
+/// characters (for example, `jre-270` is a different Java major).
+pub(crate) fn is_java27_name(name: &str) -> bool {
+    own_java_name(&name.to_ascii_lowercase())
+}
+
 /// The Java of this prestarter in `updates` that is still there, if any.
 pub fn our_java_folders(store: &Path) -> Vec<PathBuf> {
     let updates = store.join("updates");
@@ -624,7 +630,7 @@ fn launcher_of_this_computer() -> Option<String> {
         return None;
     }
     let jre = java.file_name()?.to_str()?.to_ascii_lowercase();
-    if !jre.starts_with("jre-27") {
+    if !is_java27_name(&jre) {
         return None;
     }
     let launcher_dir = updates.parent()?;
@@ -957,6 +963,10 @@ mod tests {
         assert!(!own_java_name("jre-27.0.1.1-winX64.json"));
         assert!(!own_java_name("jre-21.0.2-winX64"));
         assert!(!own_java_name("prestarter-tmp-1"));
+        assert!(is_java27_name("JRE-27.0.1.1-winX64"));
+        assert!(!is_java27_name("jre-270.0.1-winX64"));
+        assert!(!is_java27_name("jre-27foreign"));
+        assert!(!is_java27_name("jre-27"));
     }
 
     #[cfg(unix)]

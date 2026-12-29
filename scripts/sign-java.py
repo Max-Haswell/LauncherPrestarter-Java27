@@ -15,6 +15,8 @@ import sys
 import tempfile
 
 
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_PRIVATE_KEY_BYTES = 64 * 1024
 MAX_SIGNATURE_BYTES = 4096
 
 
@@ -40,6 +42,15 @@ def close_fd(fd):
         os.close(fd)
     except OSError:
         pass
+
+
+def read_bounded(path, limit, description):
+    """Read a small control file without allowing an unbounded allocation."""
+    with path.open("rb") as file:
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(f"{description} is larger than {limit} bytes: {path}")
+    return data
 
 
 def stage_output(path, data):
@@ -185,7 +196,7 @@ def sign(key_path, folder):
         if manifest.is_symlink() or not manifest.is_file():
             sys.exit(f"Refusing to sign a manifest that is not a regular file: {manifest}")
         try:
-            sources.append((manifest, manifest.read_bytes()))
+            sources.append((manifest, read_bounded(manifest, MAX_MANIFEST_BYTES, "Manifest")))
         except OSError as error:
             sys.exit(f"Cannot read manifest {manifest}: {error}")
     # Check and remember every destination before the first write. A directory, an unreadable
@@ -199,7 +210,10 @@ def sign(key_path, folder):
             sys.exit(str(error))
         destinations.append((manifest, destination, old_state))
     serialization, _ = crypto()
-    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+    key = serialization.load_pem_private_key(
+        read_bounded(key_path, MAX_PRIVATE_KEY_BYTES, "Private key"),
+        password=None,
+    )
     # Finish all signing and staging before the first replacement as well: a key, read, or
     # disk failure must not leave a mixture of old and new signatures.
     signed = [(manifest, key.sign(data).hex().encode("ascii")) for manifest, data in sources]

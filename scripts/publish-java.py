@@ -19,6 +19,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import sys
 import tarfile
 import tempfile
@@ -28,6 +30,9 @@ import urllib.request
 import zipfile
 
 FEATURE = 27
+# GitHub's release list can contain many assets, while Java metadata and signatures are small.
+MAX_API_JSON_BYTES = 4 * 1024 * 1024
+MAX_METADATA_BYTES = 64 * 1024
 API = "https://api.github.com/repos/bell-sw/Liberica/releases"
 PLATFORMS = {
     "windows-amd64": "zip",
@@ -56,6 +61,25 @@ def open_url(url):
     return opener.open(urllib.request.Request(url, headers={"User-Agent": "publish-java"}), timeout=60)
 
 
+def read_bounded(reader, limit, description):
+    """Read at most `limit` bytes, including when a stream returns short reads."""
+    chunks = []
+    size = 0
+    while size <= limit:
+        chunk = reader.read(min(1024 * 1024, limit + 1 - size))
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > limit:
+            raise ValueError(f"{description} is larger than {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def read_json(response, limit, description):
+    return json.loads(read_bounded(response, limit, description))
+
+
 def version_key(tag):
     return [int(part) for part in re.findall(r"\d+", tag)]
 
@@ -75,11 +99,11 @@ def find_release(version):
         if not valid_java_version(version):
             sys.exit(f"{version} is not a valid Java {FEATURE} version")
         with open_url(f"{API}/tags/{urllib.parse.quote(version, safe='')}") as response:
-            release = json.load(response)
+            release = read_json(response, MAX_API_JSON_BYTES, "GitHub release response")
     else:
         with open_url(f"{API}?per_page=30") as response:
             releases = [
-                r for r in json.load(response)
+                r for r in read_json(response, MAX_API_JSON_BYTES, "GitHub releases response")
                 if not r["draft"] and not r["prerelease"] and version_key(r["tag_name"])[:1] == [FEATURE]
             ]
         if not releases:
@@ -198,6 +222,8 @@ def publish(release, platform, output):
         # Open the output first so a network failure also closes its descriptor.
         with file, open_url(asset["browser_download_url"]) as response:
             while chunk := response.read(1024 * 1024):
+                if size + len(chunk) > asset["size"]:
+                    raise ValueError(f"{asset_name} is larger than its declared size")
                 file.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
@@ -220,10 +246,17 @@ def read_release_file(folder):
     """Return the Java home inside the folder and the properties from its `release` file."""
     for home in (folder, os.path.join(folder, "Contents", "Home")):
         path = os.path.join(home, "release")
-        if os.path.isfile(path):
-            with open(path, encoding="utf-8") as file:
-                pairs = (line.strip().split("=", 1) for line in file if "=" in line)
-                return home, {key: value.strip('"') for key, value in pairs}
+        # Metadata is not allowed to be a link: otherwise reading it can disclose a file
+        # outside the selected runtime before the archive validation gets a chance to run.
+        if os.path.isfile(path) and not os.path.islink(path):
+            with open(path, "rb") as file:
+                data = read_bounded(file, MAX_METADATA_BYTES, "Java release metadata")
+            pairs = (
+                line.strip().split("=", 1)
+                for line in data.decode("utf-8").splitlines()
+                if "=" in line
+            )
+            return home, {key: value.strip('"') for key, value in pairs}
     found = ", ".join(sorted(os.listdir(folder))[:20])
     sys.exit(f"{folder} is not an unpacked Java (no `release` file). It contains: {found}")
 
@@ -254,30 +287,40 @@ def folder_platform(properties):
 
 
 def validate_source_tree(folder, extension):
-    """Reject links that could publish data outside the selected Java folder.
+    """Reject links and special files that could publish data outside the Java folder.
 
     ZIP files are written as regular files by this project, so a symlink would silently copy
     its target (including a target outside `folder`). Tar keeps links, but an absolute or
     escaping link is not portable to the extraction directory. Internal relative tar links
-    remain supported for normal Java layouts.
+    remain supported for normal Java layouts. FIFOs, devices and sockets are never valid
+    Java payload and must be rejected instead of being archived or opened.
     """
+    folder = os.path.normpath(os.fspath(folder))
+    try:
+        source_info = os.lstat(folder)
+    except FileNotFoundError as error:
+        raise ValueError(f"Java source is not a folder: {folder}") from error
+    if not stat.S_ISDIR(source_info.st_mode):
+        raise ValueError(f"Java source must be a real folder, not a link: {folder}")
     root = os.path.realpath(folder)
     for directory, dirs, files in os.walk(folder, followlinks=False):
         for name in dirs + files:
             path = os.path.join(directory, name)
-            if not os.path.islink(path):
-                continue
-            if extension == "zip":
-                raise ValueError(f"Symbolic links are not supported in ZIP archives: {path}")
-            if os.path.isabs(os.readlink(path)):
-                raise ValueError(f"Absolute symbolic links are not supported: {path}")
-            target = os.path.realpath(path)
-            try:
-                inside = os.path.commonpath([root, target]) == root
-            except ValueError:
-                inside = False
-            if not inside:
-                raise ValueError(f"Symbolic link points outside the Java folder: {path} -> {target}")
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                if extension == "zip":
+                    raise ValueError(f"Symbolic links are not supported in ZIP archives: {path}")
+                if os.path.isabs(os.readlink(path)):
+                    raise ValueError(f"Absolute symbolic links are not supported: {path}")
+                target = os.path.realpath(path)
+                try:
+                    inside = os.path.commonpath([root, target]) == root
+                except ValueError:
+                    inside = False
+                if not inside:
+                    raise ValueError(f"Symbolic link points outside the Java folder: {path} -> {target}")
+            elif not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise ValueError(f"Special files are not supported in Java archives: {path}")
 
 
 def make_archive(folder, path, extension):
@@ -286,6 +329,14 @@ def make_archive(folder, path, extension):
         raise ValueError(f"Unsupported archive extension: {extension}")
     if os.path.islink(path):
         raise ValueError(f"Refusing to overwrite a symbolic link: {path}")
+    folder_real = os.path.realpath(folder)
+    path_real = os.path.realpath(path)
+    try:
+        output_inside_source = os.path.commonpath([folder_real, path_real]) == folder_real
+    except ValueError:
+        output_inside_source = False
+    if output_inside_source:
+        raise ValueError("The archive output must be outside the Java source folder")
     validate_source_tree(folder, extension)
     if extension == "zip":
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -293,25 +344,41 @@ def make_archive(folder, path, extension):
                 dirs.sort()
                 relative = os.path.relpath(root, folder)
                 if relative != ".":
-                    # Keep empty directories too, but do not copy the directory mtime: copying a
-                    # runtime can change it without changing any Java file or its checksum input.
-                    info = zipfile.ZipInfo("jre/" + relative.replace(os.sep, "/") + "/")
+                    # Keep empty directories too, with fixed metadata rather than the source mtime.
+                    info = zipfile.ZipInfo(
+                        "jre/" + relative.replace(os.sep, "/") + "/",
+                        date_time=(1980, 1, 1, 0, 0, 0),
+                    )
                     info.create_system = 3
                     info.compress_type = zipfile.ZIP_STORED
-                    info.external_attr = (0o40755 << 16) | 0x10
+                    info.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
                     archive.writestr(info, b"")
                 for name in sorted(files):
                     source = os.path.join(root, name)
-                    archive.write(source, "jre/" + os.path.relpath(source, folder).replace(os.sep, "/"))
+                    arcname = "jre/" + os.path.relpath(source, folder).replace(os.sep, "/")
+                    info = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+                    info.create_system = 3
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    # Keep the regular-file type and ordinary permission bits only. In
+                    # particular, never publish setuid/setgid bits from a working folder.
+                    source_mode = os.lstat(source).st_mode
+                    info.external_attr = ((stat.S_IFREG | (source_mode & 0o777)) << 16)
+                    # Stream the file instead of loading a runtime into memory. Fixed ZipInfo
+                    # metadata makes mtime-only changes invisible in the resulting archive.
+                    with open(source, "rb") as input_file, archive.open(info, "w") as output_file:
+                        shutil.copyfileobj(input_file, output_file, 1024 * 1024)
         return
 
     def fix_mode(info):
         # A Java copied through Windows loses the executable bits.
         parts = info.name.split("/")
+        info.mode = stat.S_IMODE(info.mode) & 0o777
         if info.isfile() and ("bin" in parts or parts[-1] == "jspawnhelper"):
             info.mode |= 0o755
         info.uid = info.gid = 0
         info.uname = info.gname = ""
+        info.mtime = 0
+        info.pax_headers = {}
         return info
 
     with open(path, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
@@ -322,6 +389,20 @@ def make_archive(folder, path, extension):
 def publish_folder(folder, output, platform=None):
     if not os.path.isdir(folder):
         sys.exit(f"No such folder: {folder}")
+    # Validate before reading release metadata as well: a release symlink must never be used
+    # to read a file outside the selected Java folder.
+    try:
+        validate_source_tree(folder, "tar.gz")
+    except ValueError as error:
+        sys.exit(str(error))
+    source_real = os.path.realpath(folder)
+    output_real = os.path.realpath(output)
+    try:
+        output_inside_source = os.path.commonpath([source_real, output_real]) == source_real
+    except ValueError:
+        output_inside_source = False
+    if output_inside_source:
+        sys.exit("the output folder must be outside the Java folder")
     home, properties = read_release_file(folder)
     version = properties.get("JAVA_VERSION", "")
     if not valid_java_version(version):

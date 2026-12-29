@@ -12,6 +12,10 @@ use std::{
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Local metadata files have the same small bound as network manifests. In particular, a
+/// corrupted or malicious `prestarter-java27.json` must not be read into memory without limit.
+const MAX_METADATA_BYTES: u64 = 64 * 1024;
+
 fn no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
@@ -180,9 +184,16 @@ pub(crate) fn open_truncate(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = open_read(path)?;
+    let file = open_read(path)?;
     let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
+    file.take(MAX_METADATA_BYTES.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_METADATA_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Metadata file is larger than {MAX_METADATA_BYTES} bytes: {}", path.display()),
+        ));
+    }
     Ok(data)
 }
 
@@ -392,5 +403,19 @@ mod tests {
         assert!(moved, "a free destination should accept the move: {moved}");
         assert!(!source_exists, "the source is removed only after a complete copy");
         assert_eq!(moved_contents, b"source");
+    }
+
+    #[test]
+    fn metadata_reads_have_a_hard_size_limit() {
+        let root = std::env::temp_dir().join(format!("prestarter-safe-fs-read-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("large.json");
+        fs::write(&path, vec![b'x'; (MAX_METADATA_BYTES + 1) as usize]).unwrap();
+
+        let result = read(&path);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_err(), "an oversized local metadata file must be rejected");
     }
 }

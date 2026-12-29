@@ -39,6 +39,52 @@ class PublishJavaTests(unittest.TestCase):
             "windows-aarch64",
         )
 
+    def test_control_responses_and_metadata_have_hard_size_limits(self):
+        self.assertEqual(
+            publish_java.read_bounded(io.BytesIO(b"1234"), 4, "control"),
+            b"1234",
+        )
+        with self.assertRaises(ValueError):
+            publish_java.read_bounded(io.BytesIO(b"12345"), 4, "control")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "jre"
+            source.mkdir()
+            (source / "release").write_bytes(b"x" * 33)
+            with patch.object(publish_java, "MAX_METADATA_BYTES", 32):
+                with self.assertRaises(ValueError):
+                    publish_java.read_release_file(str(source))
+
+    def test_github_release_response_has_a_hard_size_limit(self):
+        with (
+            patch.object(publish_java, "MAX_API_JSON_BYTES", 16),
+            patch.object(publish_java, "open_url", return_value=io.BytesIO(b"x" * 17)),
+        ):
+            with self.assertRaises(ValueError):
+                publish_java.find_release("27.0.1.1")
+
+    def test_folder_publish_rejects_a_symlinked_source_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            actual = root / "actual"
+            (actual / "bin").mkdir(parents=True)
+            (actual / "bin" / "java").write_bytes(b"java")
+            (actual / "release").write_text(
+                'JAVA_VERSION="27.0.1.1"\nOS_NAME="Linux"\nOS_ARCH="x86_64"\n',
+                encoding="utf-8",
+            )
+            source = root / "linked"
+            try:
+                source.symlink_to(actual, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symbolic links are unavailable: {error}")
+            output = root / "published"
+
+            with self.assertRaises(SystemExit):
+                publish_java.publish_folder(str(source), str(output), "linux-amd64")
+            self.assertFalse(output.exists())
+
     def test_archives_reject_links_outside_the_java_folder(self):
         for extension in ("zip", "tar.gz"):
             with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
@@ -77,6 +123,62 @@ class PublishJavaTests(unittest.TestCase):
                 self.assertTrue(link.issym())
                 self.assertEqual(link.linkname, "bin/java")
 
+    def test_archives_are_reproducible_when_only_mtimes_change(self):
+        for extension in ("zip", "tar.gz"):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / "jre"
+                (source / "bin").mkdir(parents=True)
+                (source / "bin" / "java").write_bytes(b"java")
+                (source / "empty").mkdir()
+                archive = root / f"archive.{extension}"
+
+                publish_java.make_archive(str(source), str(archive), extension)
+                first = archive.read_bytes()
+                os.utime(source / "bin" / "java", (1, 1))
+                os.utime(source / "bin", (1, 1))
+                os.utime(source / "empty", (1, 1))
+                publish_java.make_archive(str(source), str(archive), extension)
+
+                self.assertEqual(archive.read_bytes(), first, "mtime-only changes must not change an archive")
+
+    def test_archives_drop_special_permission_bits(self):
+        if os.name == "nt":
+            self.skipTest("Unix permission bits are not meaningful on Windows")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "jre"
+            (source / "bin").mkdir(parents=True)
+            executable = source / "bin" / "java"
+            executable.write_bytes(b"java")
+            executable.chmod(0o4755)
+            for extension in ("zip", "tar.gz"):
+                with self.subTest(extension=extension):
+                    archive = root / f"archive.{extension}"
+                    publish_java.make_archive(str(source), str(archive), extension)
+                    if extension == "zip":
+                        with zipfile.ZipFile(archive) as packed:
+                            mode = (packed.getinfo("jre/bin/java").external_attr >> 16) & 0o7777
+                    else:
+                        with tarfile.open(archive, "r:gz") as packed:
+                            mode = packed.getmember("jre/bin/java").mode & 0o7777
+                    self.assertEqual(mode, 0o755)
+
+    def test_archives_reject_special_files(self):
+        if os.name == "nt" or not hasattr(os, "mkfifo"):
+            self.skipTest("FIFOs are not available on this platform")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "jre"
+            (source / "bin").mkdir(parents=True)
+            (source / "bin" / "java").write_bytes(b"java")
+            os.mkfifo(source / "fifo")
+            archive = root / "archive.tar.gz"
+
+            with self.assertRaises(ValueError):
+                publish_java.make_archive(str(source), str(archive), "tar.gz")
+            self.assertFalse(archive.exists())
+
     def test_zip_keeps_empty_directories(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -96,6 +198,21 @@ class PublishJavaTests(unittest.TestCase):
             os.utime(source / "empty", (1, 1))
             publish_java.make_archive(str(source), str(archive), "zip")
             self.assertEqual(archive.read_bytes(), first, "directory mtimes must not change the archive")
+
+    def test_folder_publish_rejects_an_output_inside_the_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "jre"
+            (source / "bin").mkdir(parents=True)
+            (source / "bin" / "java").write_bytes(b"java")
+            (source / "release").write_text(
+                'JAVA_VERSION="27.0.1.1"\nOS_NAME="Linux"\nOS_ARCH="x86_64"\n',
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(SystemExit):
+                publish_java.publish_folder(str(source), str(source / "published"), "linux-amd64")
+            self.assertFalse((source / "published").exists())
 
     def test_folder_archive_filename_contains_the_full_checksum(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -189,6 +306,29 @@ class PublishJavaTests(unittest.TestCase):
             self.assertFalse(manifest.is_symlink())
             self.assertEqual(manifest.read_bytes(), b'{"published":true}')
             self.assertEqual(outside.read_text(encoding="utf-8"), "must not change")
+
+    def test_download_stops_when_asset_exceeds_its_declared_size(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "published"
+            output.mkdir()
+            body = b"archive body"
+            tag = "27.0.1.1"
+            platform = "linux-amd64"
+            release = {
+                "tag_name": tag,
+                "assets": [{
+                    "name": f"bellsoft-jre{tag}-{platform}-full.tar.gz",
+                    "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                    "size": len(body) - 1,
+                    "browser_download_url": "https://example.test/java",
+                }],
+            }
+
+            with patch.object(publish_java, "open_url", return_value=io.BytesIO(body)):
+                with self.assertRaises(SystemExit):
+                    publish_java.publish(release, platform, str(output))
+
+            self.assertEqual(list(output.iterdir()), [], "an oversized response must not be published")
 
     def test_downloaded_asset_does_not_follow_its_legacy_part_symlink(self):
         with tempfile.TemporaryDirectory() as temporary:

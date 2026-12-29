@@ -609,7 +609,7 @@ pub fn may_stay_in_use(store: &Path, target: &Path) -> bool {
     let ours = ours.is_some_and(|manifest| java_dir(store, &manifest) != target);
     ours && entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        name.starts_with("jre-27") && entry.path().is_dir()
+        crate::runner::is_java27_name(&name) && entry.path().is_dir()
     })
 }
 
@@ -771,7 +771,9 @@ fn extract_zip_from(archive: &mut File, dest: &Path, progress: &mut Progress) ->
             #[cfg(unix)]
             if let Some(mode) = unix_mode {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+                // ZIP stores the complete mode, including file type and setuid/setgid bits.
+                // Java does not need privileged permission bits; never apply them to a downloaded file.
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777))?;
             }
         }
         progress(i as u64 + 1, total);
@@ -1386,6 +1388,36 @@ mod tests {
         assert!(result.is_err(), "a full disk must stop extraction: {result:?}");
         assert!(result.unwrap_err().to_string().contains("Not enough disk space"));
         assert!(!extracted, "the entry must not be written after the space check fails");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_extraction_drops_special_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("prestarter-test-zip-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let destination = root.join("unpacked");
+        fs::create_dir_all(&destination).unwrap();
+        let mut body = zip_with_java();
+        // Central directory external attributes are at offset 38 in each header. Replace the
+        // ordinary mode with a regular file + setuid + 0755 mode, as a malicious ZIP could do.
+        let central = body
+            .windows(4)
+            .position(|bytes| bytes == [0x50, 0x4b, 0x01, 0x02])
+            .expect("the test ZIP has a central directory");
+        body[central + 38..central + 42].copy_from_slice(&(0o104755u32 << 16).to_le_bytes());
+        let archive = root.join("mode.zip");
+        fs::write(&archive, body).unwrap();
+
+        let result = extract_zip(&archive, &destination, &mut |_, _| {});
+        let mode = fs::metadata(destination.join("jre/bin/java"))
+            .map(|metadata| metadata.permissions().mode() & 0o7777)
+            .ok();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_ok(), "the ZIP must still be readable: {result:?}");
+        assert_eq!(mode, Some(0o755), "setuid and other special bits must not be extracted");
     }
 
     #[test]

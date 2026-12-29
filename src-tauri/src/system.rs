@@ -321,10 +321,7 @@ pub fn find_existing_java_in_store(dir: &Path) -> Option<std::path::PathBuf> {
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
         let lower = name.to_string_lossy().to_ascii_lowercase();
-        let versioned = lower.starts_with("jre-27")
-            && !lower.ends_with(".json")
-            && !lower.ends_with(".part")
-            && !lower.ends_with(".zip");
+        let versioned = crate::runner::is_java27_name(&lower);
         let legacy = lower.strip_prefix("jre-own-").is_some_and(|pid| pid.parse::<u32>().is_ok());
         if versioned || legacy {
             names.push(name);
@@ -410,13 +407,7 @@ fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
 fn java27_candidates(names: &[OsString]) -> Vec<OsString> {
     let mut candidates: Vec<OsString> = names
         .iter()
-        .filter(|name| {
-            let name = name.to_string_lossy().to_ascii_lowercase();
-            name.starts_with("jre-27")
-                && !name.ends_with(".json")
-                && !name.ends_with(".part")
-                && !name.ends_with(".zip")
-        })
+        .filter(|name| crate::runner::is_java27_name(&name.to_string_lossy()))
         .cloned()
         .collect();
     candidates.sort_by(|left, right| natural_cmp(&left.to_string_lossy(), &right.to_string_lossy()));
@@ -507,7 +498,7 @@ fn folders_of_the_running_java(javaw: &Path) -> Option<(std::path::PathBuf, std:
     }
     let java_home = java_bin.parent()?;
     if !java_home.file_name().is_some_and(|name| {
-        name.to_string_lossy().to_ascii_lowercase().starts_with("jre-27")
+        crate::runner::is_java27_name(&name.to_string_lossy())
     }) || !compatible_java_release(&java_home)
     {
         return None;
@@ -851,10 +842,17 @@ mod tests {
 
     #[test]
     fn picks_java_27_folder() {
-        let names: Vec<OsString> = ["Haswell.Test.jar", "jre-27.0.1.1-winX64", "jre-27.0.1.1-winX64.json", "jre-21.0.2-winX64"]
-            .iter()
-            .map(OsString::from)
-            .collect();
+        let names: Vec<OsString> = [
+            "Haswell.Test.jar",
+            "jre-27.0.1.1-winX64",
+            "jre-27.0.1.1-winX64.json",
+            "jre-21.0.2-winX64",
+            "jre-270.0.1-winX64",
+            "jre-27foreign",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
         assert_eq!(java27_in(&names), Some(OsString::from("jre-27.0.1.1-winX64")));
         assert_eq!(java27_in(&[]), None);
     }
