@@ -25,6 +25,18 @@ class PublishJavaTests(unittest.TestCase):
                     "macos-aarch64",
                 )
 
+    def test_windows_release_os_names_are_recognized(self):
+        for os_name in ("Windows", "Windows 10", "Windows 11", "windows server 2022"):
+            with self.subTest(os_name=os_name):
+                self.assertEqual(
+                    publish_java.folder_platform({"OS_NAME": os_name, "OS_ARCH": "amd64"}),
+                    "windows-amd64",
+                )
+        self.assertEqual(
+            publish_java.folder_platform({"OS_NAME": "Windows 11", "OS_ARCH": "arm64"}),
+            "windows-aarch64",
+        )
+
     def test_archives_reject_links_outside_the_java_folder(self):
         for extension in ("zip", "tar.gz"):
             with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:

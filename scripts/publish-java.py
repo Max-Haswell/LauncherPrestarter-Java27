@@ -229,14 +229,24 @@ def read_release_file(folder):
 
 
 def folder_platform(properties):
-    system = {
-        "Windows": "windows",
-        "Linux": "linux",
-        "Darwin": "macos",
-        "Mac OS X": "macos",
-        "macOS": "macos",
-    }.get(properties.get("OS_NAME"))
-    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "aarch64"}.get(properties.get("OS_ARCH"))
+    # OpenJDK commonly writes the concrete Windows version (for example "Windows 10")
+    # rather than just "Windows". Use the same normalization as the prestarter's release
+    # metadata check, including the ARM64 spelling used by some JDK distributions.
+    os_name = properties.get("OS_NAME", "").strip().lower()
+    if os_name == "windows" or os_name.startswith("windows "):
+        system = "windows"
+    elif os_name == "linux":
+        system = "linux"
+    elif os_name in {"darwin", "mac os x", "macos"}:
+        system = "macos"
+    else:
+        system = None
+    arch = {
+        "x86_64": "amd64",
+        "amd64": "amd64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+    }.get(properties.get("OS_ARCH", "").strip().lower())
     platform = f"{system}-{arch}"
     if platform not in PLATFORMS:
         sys.exit("Cannot detect the platform of this Java, pass --platform")
