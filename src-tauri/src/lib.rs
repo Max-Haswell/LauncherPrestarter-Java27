@@ -175,6 +175,11 @@ pub(crate) fn update_and_spawn(
     min_time: Duration,
     report: &dyn Fn(Step),
 ) -> Result<()> {
+    #[cfg(test)]
+    if !config::may_touch(store) {
+        return Err(anyhow::anyhow!("Cannot use the folder {}", store.display()));
+    }
+    install::ensure_directory(store)?;
     trace("attached");
     let started = Instant::now();
     let _ = report;
@@ -349,7 +354,7 @@ pub(crate) fn update_and_spawn(
             let mut restored = None;
             if java.has_previous() {
                 match java.rollback_previous(store) {
-                    Some(previous) => {
+                    Ok(previous) => {
                         restored = Some(previous);
                         system::log(store, "The new Java could not be started; restored the previous installation");
                         // The new runtime is gone. Restore the marker state that belonged to
@@ -361,12 +366,18 @@ pub(crate) fn update_and_spawn(
                             None => clear_failure(store),
                         }
                     }
-                    None => {
+                    Err(rollback_error) => {
                         // A locked or otherwise unrestorable replacement must not be followed
                         // by a new manifest write: that could make the old manifest name it.
-                        // Remember only the failed SHA and leave the on-disk state for retry.
-                        system::log(store, "Could not restore the previous Java; the failed runtime will be retried");
-                        let _ = safe_fs::write(&store.join(FAILED_FILE), java.manifest.sha256.as_bytes());
+                        // Remember only the failed SHA when the new manifest is still current;
+                        // never overwrite the marker of an already restored predecessor.
+                        system::log(store, &format!("Could not restore the previous Java: {rollback_error:#}"));
+                        let current_is_failed = install::remembered(store)
+                            .map(|current| current.manifest.sha256.eq_ignore_ascii_case(&java.manifest.sha256))
+                            .unwrap_or(true);
+                        if current_is_failed {
+                            let _ = safe_fs::write(&store.join(FAILED_FILE), java.manifest.sha256.as_bytes());
+                        }
                     }
                 }
             } else {
@@ -615,12 +626,13 @@ fn launch_only_installed_java(min_time: Duration, report: &dyn Fn(Step)) -> Resu
             return Err(anyhow::Error::msg(format!("{e:#}")));
         }
     };
-    system::prepare_logs(&store);
     #[cfg(test)]
     if !config::may_touch(&store) {
         // A start of another test: nothing is done at all.
         return Err(anyhow::Error::msg(format!("Cannot use the folder {}: Access is denied", store.display())));
     }
+    install::ensure_directory(&store)?;
+    system::prepare_logs(&store);
     let Some(system) = system::find_launcher_java(&store) else {
         let error = anyhow::anyhow!(NOT_STARTED);
         let context = format!("Cannot use the folder {}", store.display());

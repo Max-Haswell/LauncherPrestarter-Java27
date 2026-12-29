@@ -47,12 +47,31 @@ impl Manifest {
     }
 }
 
-/// Whether a URL is allowed by the build-time transport policy. Redirects use the
-/// same check, so an HTTPS address cannot be downgraded to plaintext HTTP.
+/// Whether a URL is allowed by the build-time transport policy.
 fn url_allowed(url: &str, allow_http: bool) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
         url.scheme() == "https" || (allow_http && url.scheme() == "http")
     })
+}
+
+/// A redirect may use plaintext HTTP only when the build explicitly allows it, and never
+/// downgrade an HTTPS request to HTTP. Checking only the destination would accidentally allow
+/// that downgrade whenever `allow_http` is enabled for a local/test server.
+fn redirect_allowed(previous: &reqwest::Url, next: &reqwest::Url, allow_http: bool) -> bool {
+    url_allowed(next.as_str(), allow_http)
+        && !(previous.scheme() == "https" && next.scheme() == "http")
+}
+
+/// Read a small control response without letting a server exhaust memory with an endless body.
+fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        bail!("Control response is larger than {limit} bytes");
+    }
+    Ok(bytes)
 }
 
 /// `offset` above zero asks the server for the rest of the file only.
@@ -64,7 +83,11 @@ fn get(url: &str, timeout: Option<Duration>, offset: u64) -> Result<Response> {
     let redirect = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > 10 {
             attempt.error("too many redirects")
-        } else if !url_allowed(attempt.url().as_str(), allow_http) {
+        } else if !attempt
+            .previous()
+            .last()
+            .is_some_and(|previous| redirect_allowed(previous, attempt.url(), allow_http))
+        {
             attempt.error("Refusing an insecure Java server redirect")
         } else {
             attempt.follow()
@@ -122,12 +145,21 @@ fn real_fetch_manifest(base_urls: &[&str], platform: &str, timeout: Duration, pu
     Err(error)
 }
 
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
+
 fn fetch_one(url: &str, timeout: Duration, public_key: &str) -> Result<Manifest> {
-    let body = get(url, Some(timeout), 0)?.bytes()?;
+    // Manifests and signatures are small control files. Bound both reads: `.bytes()` and
+    // `.text()` otherwise accept an unlimited response from a broken or malicious server.
+    let body = read_limited(get(url, Some(timeout), 0)?, MAX_MANIFEST_BYTES)
+        .context("Cannot read the Java manifest within the size limit")?;
     if !public_key.is_empty() {
-        let signature = get(&format!("{url}.sig"), Some(timeout), 0)
-            .and_then(|response| Ok(response.text()?))
-            .context("Cannot get the manifest signature")?;
+        let signature = read_limited(
+            get(&format!("{url}.sig"), Some(timeout), 0)?,
+            MAX_SIGNATURE_BYTES,
+        )
+        .context("Cannot get the manifest signature within the size limit")?;
+        let signature = String::from_utf8(signature).context("Manifest signature is not UTF-8")?;
         verify_signature(public_key, &body, &signature)?;
     }
     let manifest: Manifest =
@@ -379,6 +411,21 @@ mod tests {
         assert!(url_allowed("http://127.0.0.1:8080/jre.tar.gz", true));
         assert!(!url_allowed("file:///tmp/jre.tar.gz", true));
         assert!(!url_allowed("not a URL", true));
+
+        let https = reqwest::Url::parse("https://java.example.test/jre.tar.gz").unwrap();
+        let plaintext = reqwest::Url::parse("http://java.example.test/jre.tar.gz").unwrap();
+        let secure = reqwest::Url::parse("https://mirror.example.test/jre.tar.gz").unwrap();
+        assert!(!redirect_allowed(&https, &plaintext, true), "HTTP support must not enable an HTTPS downgrade");
+        assert!(redirect_allowed(&https, &secure, false));
+        assert!(redirect_allowed(&plaintext, &plaintext, true));
+        assert!(!redirect_allowed(&plaintext, &plaintext, false));
+    }
+
+    #[test]
+    fn control_responses_have_a_hard_size_limit() {
+        assert_eq!(read_limited(&b"1234"[..], 4).unwrap(), b"1234");
+        let error = read_limited(&b"12345"[..], 4).unwrap_err();
+        assert!(error.to_string().contains("larger than 4 bytes"), "{error}");
     }
 
     #[test]

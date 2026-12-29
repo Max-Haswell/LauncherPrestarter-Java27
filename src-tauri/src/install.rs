@@ -61,42 +61,151 @@ impl Installed {
 
     /// Remove the failed replacement and restore the predecessor and its ownership record.
     /// The returned value is the restored runtime, suitable for a read-only fallback launch.
-    pub fn rollback_previous(&mut self, store: &Path) -> Option<Installed> {
-        let previous = self.previous.clone()?;
-        let new_root = java_root(&self.java_home).to_path_buf();
-        crate::runner::remove_java_in_use(store, &self.java_home);
-        // Do not restore over a runtime that could not be removed. In particular, a locked
-        // Windows directory must not make the old manifest name the new runtime.
-        if !path_is_absent(&new_root) {
-            return None;
-        }
-        if previous.saved_root != previous.original_root {
-            if !path_is_absent(&previous.original_root) {
-                return None;
-            }
-            fs::rename(&previous.saved_root, &previous.original_root).ok()?;
-        }
-        let java_home = java_home_in(&previous.original_root)?;
-        let manifest_path = store.join(CURRENT_FILE);
-        match &previous.manifest_json {
-            Some(json) => crate::safe_fs::write(&manifest_path, json).ok()?,
-            None => match fs::remove_file(&manifest_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return None,
-            },
-        }
+    /// An error means that the caller must not assume that either the old runtime or its
+    /// manifest was restored; the transaction below makes a best effort to put both back.
+    pub fn rollback_previous(&mut self, store: &Path) -> Result<Installed> {
+        let previous = self
+            .previous
+            .clone()
+            .ok_or_else(|| anyhow!("There is no previous Java to restore"))?;
+        let restored = rollback_previous_impl(store, &self.java_home, &previous, &mut |path, data| -> Result<()> {
+            crate::safe_fs::write(path, data)?;
+            Ok(())
+        })?;
         self.previous = None;
-        Some(Installed {
-            manifest: previous.manifest,
-            java_home,
+        Ok(restored)
+    }
+}
+
+/// Restore a predecessor without deleting the new runtime until the old manifest is safely in
+/// place. The writer is injectable so a regression test can fail the manifest write after the
+/// directory moves and verify the complete recovery, rather than only testing a happy path.
+fn rollback_previous_impl(
+    store: &Path,
+    java_home: &Path,
+    previous: &PreviousInstallation,
+    write_manifest: &mut dyn FnMut(&Path, &[u8]) -> Result<()>,
+) -> Result<Installed> {
+    let manifest_path = store.join(CURRENT_FILE);
+    let current_manifest = crate::safe_fs::read(&manifest_path)
+        .with_context(|| format!("Cannot read current Java manifest {}", manifest_path.display()))?;
+    let remembered = remembered(store)
+        .ok_or_else(|| anyhow!("The current Java manifest does not identify the new runtime"))?;
+    let new_root = java_root(java_home).to_path_buf();
+    if remembered.java_home != new_root {
+        bail!("The current Java manifest does not own {}", new_root.display());
+    }
+
+    let old_root = previous.original_root.clone();
+    let saved_root = previous.saved_root.clone();
+    let old_manifest = match &previous.manifest_json {
+        Some(json) => json.clone(),
+        None => serde_json::to_vec(&previous.manifest)?,
+    };
+    let new_root_present = match fs::symlink_metadata(&new_root) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                bail!("The new Java path is not a regular directory: {}", new_root.display());
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot inspect {}", new_root.display()));
+        }
+    };
+
+    // Keep the failed runtime recoverable until the old state is committed. A locked Windows
+    // directory makes this rename fail before anything else is changed, which is safe.
+    let holding = if new_root_present { Some(create_temp_dir(store)?) } else { None };
+    let backup = holding.as_ref().map(|directory| directory.join("new-runtime"));
+    if let (Some(holding), Some(backup)) = (holding.as_ref(), backup.as_ref()) {
+        if let Err(error) = fs::rename(&new_root, backup) {
+            let _ = fs::remove_dir(holding);
+            return Err(error).with_context(|| format!("Cannot preserve the new Java in {}", backup.display()));
+        }
+    }
+
+    let mut old_moved = false;
+    let result = (|| -> Result<Installed> {
+        if saved_root != old_root {
+            if !path_is_absent(&old_root) {
+                bail!("Cannot restore the previous Java over {}", old_root.display());
+            }
+            fs::rename(&saved_root, &old_root)
+                .with_context(|| format!("Cannot restore the previous Java in {}", old_root.display()))?;
+            old_moved = true;
+        }
+        let restored_home = java_home_in(&old_root)
+            .ok_or_else(|| anyhow!("The restored Java in {} is not usable", old_root.display()))?;
+        write_manifest(&manifest_path, &old_manifest)?;
+        Ok(Installed {
+            manifest: previous.manifest.clone(),
+            java_home: restored_home,
             previous: None,
         })
+    })();
+
+    match result {
+        Ok(installed) => {
+            // The old state is now consistent. A failed cleanup must not turn a successful
+            // rollback into an error; the preserved failed runtime is never followed as a link.
+            if let Some(backup) = backup.as_ref() {
+                let _ = fs::remove_dir_all(backup);
+            }
+            if let Some(holding) = holding.as_ref() {
+                let _ = fs::remove_dir(holding);
+            }
+            Ok(installed)
+        }
+        Err(error) => {
+            let mut recovery_errors = Vec::new();
+            if old_moved {
+                if let Err(recovery) = fs::rename(&old_root, &saved_root) {
+                    recovery_errors.push(format!("cannot put the previous Java back: {recovery}"));
+                }
+            }
+            if let Some(backup) = backup.as_ref() {
+                if !path_is_absent(&new_root) {
+                    recovery_errors.push(format!("the new Java path is still occupied: {}", new_root.display()));
+                } else if let Err(recovery) = fs::rename(backup, &new_root) {
+                    recovery_errors.push(format!("cannot put the new Java back: {recovery}"));
+                }
+            }
+            // `safe_fs::write` is atomic in production. Restore the original bytes as well so
+            // even an injected writer that wrote before returning an error cannot leave a new
+            // manifest naming a runtime that has been moved away.
+            if let Err(recovery) = crate::safe_fs::write(&manifest_path, &current_manifest) {
+                recovery_errors.push(format!("cannot restore the current manifest: {recovery}"));
+            }
+            if let Some(holding) = holding.as_ref() {
+                let _ = fs::remove_dir(holding);
+            }
+            if recovery_errors.is_empty() {
+                Err(error)
+            } else {
+                Err(anyhow!("{error:#}; rollback recovery also failed: {}", recovery_errors.join("; ")))
+            }
+        }
     }
 }
 
 fn path_is_absent(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Create a directory only when it is absent, and never accept a symlink in its place.
+pub(crate) fn ensure_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => bail!("Path is not a regular directory: {}", path.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)
+                .with_context(|| format!("Cannot create folder {}", path.display()))?;
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect folder {}", path.display())),
+    }
 }
 
 /// `updates/jre-<version without build number>-<platform>` inside the store.
@@ -202,7 +311,7 @@ fn install_impl(
     // `fetch_manifest` validates network input already, but this function is also used by
     // publishing and tests directly. Never move files before rejecting an invalid manifest.
     manifest.validate()?;
-    fs::create_dir_all(store)?;
+    ensure_directory(store)?;
     // Remember the previous installation before the new manifest is written. A stray Java
     // folder without this manifest is not ours and must never be removed here.
     let previous = installed(store);
@@ -334,23 +443,43 @@ fn install_from(
     let root_java_home = java_home_in(&root)
         .ok_or_else(|| anyhow!("The downloaded archive does not contain a Java executable"))?;
 
+    #[cfg(test)]
+    if !crate::config::may_touch(store) {
+        return Err(anyhow!("Cannot use the folder {}", store.display()));
+    }
+
     let target = java_dir(store, manifest);
     // A directory with the right name is not automatically ours. In particular, a launcher
     // may have installed a runtime of the same version here without our manifest. Never move
     // or replace such a directory: the previous manifest is the ownership record we have.
+    // `symlink_metadata` also treats a dangling link as present instead of mistaking it for an
+    // absent target and replacing it.
     let owned_target = remembered(store).is_some_and(|old| old.java_home == target);
-    if target.exists() && !owned_target {
-        return Err(anyhow!(
-            "Cannot replace Java in {}: it was not installed by this prestarter",
-            target.display()
-        ));
+    if !path_is_absent(&target) {
+        let metadata = fs::symlink_metadata(&target)
+            .with_context(|| format!("Cannot inspect Java target {}", target.display()))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("Java target is not a regular directory: {}", target.display());
+        }
+        if !owned_target {
+            return Err(anyhow!(
+                "Cannot replace Java in {}: it was not installed by this prestarter",
+                target.display()
+            ));
+        }
     }
     // The marker belongs to the actual Java home. In a macOS archive that is Contents/Home,
     // not the archive root; otherwise `installed` would never see an interrupted installation.
     crate::safe_fs::write(&root_java_home.join(UNFINISHED_FILE), b"")?;
-    fs::create_dir_all(store.join("updates"))?;
+    let updates = store.join("updates");
+    ensure_directory(&updates)?;
     let replaced = store.join(format!("{REPLACED_PREFIX}{}", std::process::id()));
-    if replaced.exists() {
+    if !path_is_absent(&replaced) {
+        let metadata = fs::symlink_metadata(&replaced)
+            .with_context(|| format!("Cannot inspect replacement folder {}", replaced.display()))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("Replacement path is not a regular directory: {}", replaced.display());
+        }
         // A stale replacement may contain a runtime moved by an older version. Only an empty
         // temporary directory is safe to discard; never delete a Java layout or unknown files.
         if has_java_bin(&replaced) || !directory_has_no_files(&replaced) {
@@ -358,56 +487,68 @@ fn install_from(
         }
         remove_if_exists(&replaced)?;
     }
-    if target.exists() {
+    if !path_is_absent(&target) {
         // A folder cannot be renamed while a game is running from it. Leaving it untouched is
         // safer than trying to install over it or deleting a runtime that another process uses.
         fs::rename(&target, &replaced).context(BUSY_REPLACE)?;
     }
     if let Err(e) = fs::rename(&root, &target) {
-        let _ = fs::rename(&replaced, &target);
-        return Err(e).context(BUSY_MOVE);
+        let restored = if path_is_absent(&replaced) {
+            Ok(())
+        } else {
+            fs::rename(&replaced, &target)
+        };
+        return match restored {
+            Ok(()) => Err(e).context(BUSY_MOVE),
+            Err(restore) => Err(e)
+                .context(BUSY_MOVE)
+                .context(format!("Could not restore the previous Java: {restore}")),
+        };
     }
 
-    // Written last and atomically: only a complete installation is ever recorded.
-    // Keep the old manifest as well: a later error must not leave the new manifest naming a
-    // runtime which has already been rolled back.
-    let manifest_path = store.join(CURRENT_FILE);
-    let previous_manifest = crate::safe_fs::read(&manifest_path).ok();
-    let pending = temp.join(CURRENT_FILE);
-    let mut manifest_committed = false;
-    let committed = (|| -> Result<Installed> {
-        crate::safe_fs::write(&pending, serde_json::to_string_pretty(manifest)?.as_bytes())?;
-        fs::rename(&pending, &manifest_path)?;
-        manifest_committed = true;
+    // Validate everything that can fail before committing the manifest. After the atomic
+    // rename there is no fallible operation left, so an error can never leave a new manifest
+    // naming a runtime that still needs to be rolled back.
+    let pending_manifest = serde_json::to_string_pretty(manifest)?;
+    let java_home = java_home_in(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
+    let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
+    if java_root(&java_home) != java_home.as_path() {
+        let _ = fs::remove_file(target.join(UNFINISHED_FILE));
+    }
+    if !path_is_absent(&java_home.join(UNFINISHED_FILE))
+        || (java_root(&java_home) != java_home.as_path() && !path_is_absent(&target.join(UNFINISHED_FILE)))
+    {
+        bail!("Java installation failed: the unfinished marker could not be removed");
+    }
 
-        let java_home = java_home_in(&target).ok_or_else(|| anyhow!("Java installation failed"))?;
-        // The last step: from here on this Java counts as installed. Remove a legacy root marker
-        // too, since older versions wrote it beside Contents/Home instead of inside that folder.
-        let _ = fs::remove_file(java_home.join(UNFINISHED_FILE));
-        if java_root(&java_home) != java_home.as_path() {
-            let _ = fs::remove_file(target.join(UNFINISHED_FILE));
-        }
-        installed(store).ok_or_else(|| anyhow!("Java installation failed"))
+    let manifest_path = store.join(CURRENT_FILE);
+    let pending = temp.join(CURRENT_FILE);
+    let committed = (|| -> Result<Installed> {
+        crate::safe_fs::write(&pending, pending_manifest.as_bytes())?;
+        fs::rename(&pending, &manifest_path)?;
+        Ok(Installed {
+            manifest: manifest.clone(),
+            java_home: java_home.clone(),
+            previous: None,
+        })
     })();
 
     match committed {
         Ok(installed) => Ok(installed),
         Err(error) => {
-            // Every error after moving the old runtime must roll back, not just a failed
-            // manifest rename. In particular, a full disk while writing the pending manifest
-            // must not strand the previous Java in `prestarter-replaced-*`.
-            let new_removed = fs::remove_dir_all(&target).is_ok() || !target.exists();
-            let old_restored = if replaced.exists() {
-                new_removed && (fs::rename(&replaced, &target).is_ok() || !replaced.exists())
+            // The old manifest was not replaced. Restore only directories and report a failed
+            // restore instead of silently leaving the old manifest naming the new runtime.
+            let new_removed = fs::remove_dir_all(&target).is_ok() || path_is_absent(&target);
+            let old_restored = if !path_is_absent(&replaced) {
+                new_removed
+                    && (fs::rename(&replaced, &target).is_ok() || path_is_absent(&replaced))
             } else {
                 new_removed
             };
-            if manifest_committed && old_restored {
-                if let Some(previous) = previous_manifest {
-                    let _ = crate::safe_fs::write(&manifest_path, &previous);
-                } else {
-                    let _ = fs::remove_file(&manifest_path);
-                }
+            if !old_restored {
+                return Err(error)
+                    .context(BUSY_MOVE)
+                    .context("Could not restore the previous Java directory");
             }
             Err(error).context(BUSY_MOVE)
         }
@@ -422,7 +563,13 @@ fn partial_file(store: &Path, manifest: &Manifest) -> PathBuf {
 /// Whether a Java folder in use may stay: only a Java of another version that this prestarter
 /// installed itself. Java of a launcher installed on this computer is not ours to move.
 pub fn may_stay_in_use(store: &Path, target: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(store.join("updates")) else {
+    let updates = store.join("updates");
+    if !fs::symlink_metadata(&updates).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink()
+    }) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(updates) else {
         return false;
     };
     let ours = crate::safe_fs::read(&store.join(CURRENT_FILE))
@@ -518,6 +665,11 @@ pub fn remove_temp_folders(store: &Path) {
     if !crate::config::may_touch(store) {
         return;
     }
+    if !fs::symlink_metadata(store).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink()
+    }) {
+        return;
+    }
     for entry in entries_starting_with(store, TEMP_PREFIX) {
         if !has_java_bin(&entry) && directory_has_no_files(&entry) {
             let _ = fs::remove_dir_all(entry);
@@ -540,7 +692,9 @@ fn entries_starting_with<'a>(store: &Path, prefix: &'a str) -> impl Iterator<Ite
 }
 
 fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<()> {
-    let mut zip = ZipArchive::new(File::open(archive)?)?;
+    // Do not follow a link swapped in after the download verification. The archive has
+    // already been authenticated by its manifest checksum.
+    let mut zip = ZipArchive::new(crate::safe_fs::open_read(archive)?)?;
     let total = zip.len() as u64;
 
     for i in 0..zip.len() {
@@ -554,11 +708,24 @@ fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<(
         if entry.is_dir() {
             fs::create_dir_all(path)?;
         } else {
+            let expected = entry.size();
+            // A compressed archive can expand far beyond its own size. Check the actual
+            // free space before every file instead of relying only on the pre-install estimate.
+            check_free_space(free_space(dest), expected)
+                .with_context(|| format!("Cannot unpack {}", path.display()))?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            io::copy(&mut entry, &mut File::create(&path)?)
-                .with_context(|| format!("Cannot unpack {}", path.display()))?;
+            let mut output = File::create(&path)?;
+            // Also enforce the central-directory size while decompressing. A malformed ZIP
+            // must not write an unbounded stream merely because its declared size is small.
+            let copied = {
+                let mut limited = (&mut entry).take(expected.saturating_add(1));
+                io::copy(&mut limited, &mut output)?
+            };
+            if copied != expected {
+                bail!("Cannot unpack {}: the entry size does not match its metadata", path.display());
+            }
             #[cfg(unix)]
             if let Some(mode) = unix_mode {
                 use std::os::unix::fs::PermissionsExt;
@@ -629,13 +796,19 @@ fn validate_archive_links(dest: &Path) -> Result<()> {
 }
 
 fn extract_tar_gz(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<()> {
-    let file = File::open(archive)?;
+    let file = crate::safe_fs::open_read(archive)?;
     let total = file.metadata()?.len();
     let reader = ProgressReader { inner: file, total, processed: 0, progress };
     let mut tar = Archive::new(GzDecoder::new(reader));
 
     for entry in tar.entries()? {
         let mut entry = entry?;
+        // Check the uncompressed size immediately before writing this entry. The free-space
+        // value decreases as earlier entries are unpacked, so a zip/tar bomb cannot consume
+        // the whole disk after the initial archive-size estimate.
+        if entry.size() > 0 {
+            check_free_space(free_space(dest), entry.size())?;
+        }
         // `unpack_in` refuses to write outside of `dest`.
         if !entry.unpack_in(dest)? {
             bail!("Unsafe path in archive: {}", entry.path()?.display());
@@ -827,6 +1000,59 @@ mod tests {
         assert!(result.is_err(), "the pending manifest write must fail");
         assert!(!new_runtime_left, "the unfinished new runtime must be rolled back");
         assert_eq!(kept.expect("the previous installation must remain").manifest.version, old.version);
+    }
+
+    #[test]
+    fn failed_rollback_manifest_write_restores_both_runtimes() {
+        let (store, _alone) = temp_store("rollback-manifest-write");
+        let old_body = tar_gz(&java_path());
+        let mut old = manifest(&old_body);
+        old.version = "27.0.0.1".into();
+        run(&store, old_body, &old).unwrap();
+
+        let new_body = tar_gz(&java_path());
+        let mut new = manifest(&new_body);
+        new.version = "27.0.1.1".into();
+        let installed = install_for_launch(
+            &store,
+            &[&serve(new_body)],
+            &new,
+            true,
+            &mut |_, _| {},
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let previous = installed.previous.clone().expect("the old runtime must be retained");
+        let manifest_path = store.join(CURRENT_FILE);
+        let before = fs::read(&manifest_path).unwrap();
+        let new_root = java_dir(&store, &new);
+        let old_root = java_dir(&store, &old);
+
+        // Fail only the old-manifest write. Recovery uses the atomic filesystem writer and must
+        // put the new runtime and its original manifest back, without deleting either runtime.
+        let mut fail_old_manifest = |_path: &Path, _data: &[u8]| -> Result<()> {
+            Err(anyhow!("injected manifest write failure"))
+        };
+        let result = rollback_previous_impl(
+            &store,
+            &installed.java_home,
+            &previous,
+            &mut fail_old_manifest,
+        );
+        let error = match result {
+            Ok(_) => panic!("the injected manifest failure must be reported"),
+            Err(error) => error,
+        };
+        let manifest_after = fs::read(&manifest_path).unwrap();
+        let new_runtime = new_root.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" });
+        let old_runtime = old_root.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" });
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&store).unwrap();
+
+        assert!(error.to_string().contains("injected manifest write failure"), "{error}");
+        assert_eq!(manifest_after, before, "the original manifest must survive a failed rollback");
+        assert!(new_runtime.is_file(), "the new runtime must be restored after recovery");
+        assert!(old_runtime.is_file(), "the previous runtime must not be deleted");
     }
 
     /// Drop the connection in the middle of the file, then serve the requested rest.
@@ -1036,6 +1262,46 @@ mod tests {
 
         assert!(result.is_ok(), "a safe internal link must remain supported: {result:?}");
         assert_eq!(linked_java.as_deref(), Some(&b"java"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extraction_rejects_a_symlinked_archive() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-tar-archive-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let destination = root.join("unpacked");
+        fs::create_dir_all(&destination).unwrap();
+        let real_archive = root.join("real.tar.gz");
+        fs::write(&real_archive, tar_gz(&java_path())).unwrap();
+        let archive = root.join("linked.tar.gz");
+        std::os::unix::fs::symlink(&real_archive, &archive).unwrap();
+
+        let result = extract_tar_gz(&archive, &destination, &mut |_, _| {});
+        let extracted = destination.join("jre").exists();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_err(), "a symlinked archive must not be opened for extraction: {result:?}");
+        assert!(!extracted, "the rejected archive must not be unpacked");
+    }
+
+    #[test]
+    fn tar_extraction_checks_free_space_for_uncompressed_entries() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-tar-space-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let destination = root.join("unpacked");
+        fs::create_dir_all(&destination).unwrap();
+        let archive = root.join("java.tar.gz");
+        fs::write(&archive, tar_gz(&java_path())).unwrap();
+
+        crate::system::pretend_free_space(Some(3));
+        let result = extract_tar_gz(&archive, &destination, &mut |_, _| {});
+        crate::system::pretend_free_space(None);
+        let extracted = destination.join("jre/bin/java").exists();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_err(), "a full disk must stop extraction: {result:?}");
+        assert!(result.unwrap_err().to_string().contains("Not enough disk space"));
+        assert!(!extracted, "the entry must not be written after the space check fails");
     }
 
     #[test]

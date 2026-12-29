@@ -47,7 +47,8 @@ jobs:
       contents: write
     outputs:
       tag: ${{ steps.automatic.outputs.tag || steps.manual.outputs.tag }}
-      sha: ${{ steps.automatic.outputs.sha }}
+      # Pin both automatic and manual releases to the exact commit that was checked.
+      sha: ${{ steps.automatic.outputs.sha || steps.manual.outputs.sha }}
     steps:
       - name: Checkout branch for automatic release
         if: github.event_name == 'push'
@@ -95,13 +96,14 @@ jobs:
 
       - name: Manual release tag
         id: manual
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          if [ -n "$RELEASE_TAG" ]; then
-            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          # Build, notes and the release target must all use this same commit. A branch name
+          # can move while the platform jobs are running.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -127,7 +129,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && needs.prepare.outputs.sha || inputs.ref }}
+          # The prepare job pins automatic and manual releases to one immutable commit.
+          ref: ${{ needs.prepare.outputs.sha || inputs.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -240,7 +243,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && needs.prepare.outputs.sha || inputs.ref }}
+          ref: ${{ needs.prepare.outputs.sha || inputs.ref }}
           fetch-depth: 0
 
       - name: Fetch release history

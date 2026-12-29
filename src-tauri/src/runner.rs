@@ -454,7 +454,13 @@ fn own_java_name(name: &str) -> bool {
 
 /// The Java of this prestarter in `updates` that is still there, if any.
 pub fn our_java_folders(store: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(store.join("updates")) else {
+    let updates = store.join("updates");
+    if !fs::symlink_metadata(&updates).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink()
+    }) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(updates) else {
         return Vec::new();
     };
     entries
@@ -491,7 +497,8 @@ pub fn remove_java_in_use(store: &Path, java_home: &Path) {
     if remembered.java_home.as_path() != root {
         return;
     }
-    if fs::remove_dir_all(root).is_ok() || !root.exists() {
+    let absent = matches!(fs::symlink_metadata(root), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    if fs::remove_dir_all(root).is_ok() || absent {
         let _ = fs::remove_file(store.join(OUR_JAVA_FILE));
     }
 }
@@ -689,6 +696,11 @@ fn complete_java_copy(path: &Path) -> bool {
 /// to them. Both the game store and `updates` are scanned for copies made by older versions.
 fn remove_java_copies_in(store: &Path, in_use: impl Fn(&Path) -> bool) {
     for directory in [store.to_path_buf(), store.join("updates")] {
+        if !fs::symlink_metadata(&directory).is_ok_and(|metadata| {
+            metadata.is_dir() && !metadata.file_type().is_symlink()
+        }) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
@@ -1128,6 +1140,24 @@ mod tests {
         assert!(!legacy.exists());
         assert!(versioned.join("bin").is_dir(), "server Java is not a temporary copy");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_scan_a_symlinked_updates_folder() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-cleanup-dir-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("store");
+        let stale = root.join("outside/updates/jre-own-11");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(stale.join("bin")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside/updates"), store.join("updates")).unwrap();
+
+        remove_java_copies_in(&store, |_| false);
+        let preserved = stale.join("bin").is_dir();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(preserved, "cleanup must not delete a runtime through a symlinked updates folder");
     }
 
     #[cfg(windows)]

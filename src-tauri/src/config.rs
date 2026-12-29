@@ -408,8 +408,15 @@ pub fn java_dir_suffix() -> String {
 /// Create a store folder and check that it is actually writable. Merely creating a folder is not
 /// enough: an existing folder can still be read-only or protected by Windows.
 fn ensure_writable_store_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| anyhow!("Cannot create folder {}: {e}", dir.display()))?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(anyhow!("Store path is not a regular directory: {}", dir.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| anyhow!("Cannot create folder {}: {e}", dir.display()))?;
+        }
+        Err(error) => return Err(anyhow!("Cannot inspect folder {}: {error}", dir.display())),
+    }
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

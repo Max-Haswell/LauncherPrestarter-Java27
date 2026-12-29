@@ -287,6 +287,11 @@ fn compatible_java_release(home: &Path) -> bool {
 
 pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
     let updates = dir.join("updates");
+    if !fs::symlink_metadata(&updates).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink()
+    }) {
+        return None;
+    }
     let mut names = Vec::new();
     for entry in fs::read_dir(updates.as_path()).ok()?.flatten() {
         names.push(entry.file_name());
@@ -305,6 +310,11 @@ pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
 /// left by an older Prestarter as `jre-own-<pid>`. Unlike `updates`, this location is not treated
 /// by the Launcher as a server-managed Java update.
 pub fn find_existing_java_in_store(dir: &Path) -> Option<std::path::PathBuf> {
+    if !fs::symlink_metadata(dir).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink()
+    }) {
+        return None;
+    }
     let mut names = Vec::new();
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
@@ -877,6 +887,32 @@ mod tests {
         assert_eq!(discovered, None, "a link must not supply Java version metadata");
         assert!(!same, "a link must not make another runtime match the offer");
         assert_eq!(contents, b"JAVA_VERSION=\"27.0.1\"\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_store_and_updates_are_not_scanned() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-java-dir-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("store");
+        let outside = root.join("outside");
+        let home = outside.join("updates").join("jre-27.0.1.1-linux-amd64");
+        let executable = crate::runner::java_executable_file(&home);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        fs::create_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink(outside.join("updates"), store.join("updates")).unwrap();
+        let store_link = root.join("store-link");
+        std::os::unix::fs::symlink(&store, &store_link).unwrap();
+
+        let discovered = find_java_in(&store);
+        let legacy_discovered = find_existing_java_in_store(&store_link);
+        let owned_folders = crate::runner::our_java_folders(&store);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(discovered, None, "a symlinked updates folder must not expose an external Java");
+        assert_eq!(legacy_discovered, None, "a symlinked store must not expose an external Java");
+        assert!(owned_folders.is_empty(), "cleanup/discovery must not scan a symlinked updates folder");
     }
 
     #[test]
