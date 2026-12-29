@@ -9,7 +9,7 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     thread,
@@ -272,30 +272,8 @@ fn real_download_file(
 /// Open the file without truncating it. Only one prestarter may write to it on Windows.
 fn open_partial(path: &Path) -> Result<File> {
     // A partial file is written in place so that an interrupted download can be resumed.
-    // Never follow a link: otherwise a link in the store can redirect the download outside it.
-    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        bail!("Cannot write {}: symbolic link", path.display());
-    }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Also close the check/open race: the kernel must not follow a link swapped in here.
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.share_mode(FILE_SHARE_READ);
-        // Do not follow a symbolic link or another reparse point when opening the partial file.
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options
-        .open(path)
-        .with_context(|| format!("Cannot write {}", path.display()))
+    // The shared operation combines no-follow opening with a hard-link check before any write.
+    crate::safe_fs::open_resumable(path).with_context(|| format!("Cannot write {}", path.display()))
 }
 
 fn restart(file: &mut File) -> Result<()> {
@@ -436,6 +414,27 @@ mod tests {
 
         assert!(error.is_some(), "a partial-file symlink must be rejected: {error:?}");
         assert_eq!(contents, b"keep", "the link target must not be opened for writing");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn partial_download_rejects_a_hard_link() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-partial-hard-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside");
+        let destination = root.join("java.part");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::fs::hard_link(&outside, &destination).unwrap();
+
+        let result = open_partial(&destination);
+        let rejected = result.is_err();
+        drop(result);
+        let contents = std::fs::read(&outside).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(rejected, "a hard-linked partial file must not be written in place");
+        assert_eq!(contents, b"keep", "the other directory entry must remain unchanged");
     }
 
     #[test]

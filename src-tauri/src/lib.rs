@@ -308,12 +308,10 @@ pub(crate) fn update_and_spawn(
         (Ok(java), _, _) => java,
         (Err(e), Some(java), system) if !skip_failed_java && (!reinstall || system.is_none()) => {
             system::log(store, &format!("Java update failed, using the installed one: {e:#}"));
-            // A damaged Java is never started: the next try downloads it again.
-            let reason = format!("{e:#}");
-            if reason.contains("Checksum") || reason.contains("signature") {
-                system::log(store, "The installed Java is not trusted any more: it will be downloaded again");
-                install::invalidate(store);
-            }
+            // The error can belong to the newly offered manifest or archive, not to this
+            // installation. Keep its ownership record: invalidating it here would make the
+            // healthy fallback a foreign runtime on the next start and could lose the only
+            // record needed to repair it.
             java
         }
         (Err(e), None, None) => {

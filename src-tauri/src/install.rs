@@ -148,15 +148,6 @@ pub fn remembered(store: &Path) -> Option<Installed> {
     })
 }
 
-/// Forget the current installation so that it gets downloaded again.
-pub fn invalidate(store: &Path) {
-    #[cfg(test)]
-    if !crate::config::may_touch(store) {
-        return;
-    }
-    let _ = fs::remove_file(store.join(CURRENT_FILE));
-}
-
 /// Download, verify and unpack Java. The previous installation is only replaced on success.
 /// `allow_pending` false forgets an unfinished download instead of continuing it.
 pub fn install(

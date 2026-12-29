@@ -2,7 +2,7 @@
 use anyhow::{bail, Result};
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io::Write,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -61,28 +61,9 @@ pub fn prepare_logs(store: &Path) {
 }
 
 fn move_legacy_log(source: &Path, destination: &Path) {
-    if !crate::safe_fs::is_regular_file(source) {
-        return;
-    }
-    if fs::rename(source, destination).is_ok() {
-        return;
-    }
-    // Never overwrite an existing log. If Windows refuses the rename because the old log is
-    // open, a new-file copy still preserves its contents; remove the source only after that.
-    if fs::symlink_metadata(destination).is_ok() {
-        return;
-    }
-    let copied = (|| -> std::io::Result<()> {
-        let mut input = File::open(source)?;
-        let mut output = OpenOptions::new().write(true).create_new(true).open(destination)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.flush()
-    })();
-    if copied.is_ok() && fs::remove_file(source).is_ok() {
-        return;
-    }
-    // If the source is still locked, do not leave a duplicate for the next migration pass.
-    let _ = fs::remove_file(destination);
+    // The shared operation uses create_new rather than rename: Unix rename would replace an
+    // existing destination, which is exactly the data loss this migration must prevent.
+    crate::safe_fs::move_without_overwrite(source, destination);
 }
 
 /// `None` if another prestarter is already working. The returned file keeps the lock.
@@ -93,11 +74,7 @@ pub fn lock_instance(store: &Path) -> Option<Option<File>> {
         return Some(None);
     }
     let _ = fs::create_dir_all(store);
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(store.join(LOCK_FILE));
+    let file = crate::safe_fs::open_instance_lock(store.join(LOCK_FILE));
     match file {
         Ok(file) => match file.try_lock() {
             Ok(()) => Some(Some(file)),

@@ -913,6 +913,23 @@ fn failed_same_directory_reinstall_restores_previous_manifest() {
 }
 
 #[test]
+fn failed_update_keeps_the_installed_manifest() {
+    let s = Scene::new("failed-update-keeps-manifest");
+    let home = s.our_java("27.0.0.1");
+    let manifest_path = s.store.join(install::CURRENT_FILE);
+    let before = fs::read(&manifest_path).unwrap();
+    // The checksum belongs to the newly offered archive. It is not evidence that the
+    // previously installed runtime or its ownership record is damaged.
+    s.offer("27.0.1.1", true);
+
+    s.start(false, false, false).unwrap();
+
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(home.join("bin").is_dir());
+    assert_eq!(fs::read(&manifest_path).unwrap(), before, "a failed update must not invalidate the current installation");
+}
+
+#[test]
 fn failed_owned_java_is_not_reused_without_system_fallback() {
     let s = Scene::new("failed-owned-no-system");
     let home = s.failed_java_of_ours("27.0.1.1");

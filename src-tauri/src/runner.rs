@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::{
     env,
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -267,23 +267,103 @@ fn launcher_properties(store: &Path, ours_failed: bool) -> Vec<OsString> {
     properties
 }
 
-/// Quote one option for the Java launcher's environment-variable parser. In particular, a
-/// fallback store such as `C:\\Games My Games\\Haswell.Test` must remain one argument.
+/// HotSpot's `JAVA_TOOL_OPTIONS` parser copies backslashes literally and has no escape
+/// syntax for a quote. Work with OS characters rather than lossy UTF-8 so a valid Unix path
+/// is never changed, and use the same quoting rules on Windows.
+#[cfg(unix)]
+fn option_chars(value: &OsString) -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_os_str().as_bytes().iter().map(|byte| u32::from(*byte)).collect()
+}
+
+#[cfg(windows)]
+fn option_chars(value: &OsString) -> Vec<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    value.as_os_str().encode_wide().map(u32::from).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn option_chars(value: &OsString) -> Vec<u32> {
+    value.to_string_lossy().chars().map(u32::from).collect()
+}
+
+#[cfg(unix)]
+fn option_os_string(chars: &[u32]) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(chars.iter().map(|character| *character as u8).collect())
+}
+
+#[cfg(windows)]
+fn option_os_string(chars: &[u32]) -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    OsString::from_wide(&chars.iter().map(|character| *character as u16).collect::<Vec<_>>())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn option_os_string(chars: &[u32]) -> OsString {
+    OsString::from(chars.iter().filter_map(|character| char::from_u32(*character)).collect::<String>())
+}
+
+fn java_space(character: u32) -> bool {
+    // These are the ASCII whitespace bytes recognized by the HotSpot parser in the C locale.
+    matches!(character, 0x09..=0x0d | 0x20)
+}
+
+/// Quote one option for HotSpot's environment-variable parser. A pair of quotes is enough
+/// for ordinary paths. If both quote characters occur, each special character is quoted with
+/// the opposite delimiter; adjacent quoted and unquoted pieces form one token, so even quotes
+/// and whitespace in the same path survive without inventing an unsupported escape syntax.
+fn quote_java_option(property: &OsString) -> OsString {
+    let chars = option_chars(property);
+    let has_single = chars.contains(&u32::from(b'\''));
+    let has_double = chars.contains(&u32::from(b'"'));
+    let has_space = chars.iter().any(|character| java_space(*character));
+    let mut encoded = Vec::with_capacity(chars.len() + 2);
+
+    if has_single && has_double {
+        for &character in &chars {
+            let delimiter = match character {
+                value if value == u32::from(b'\'') => Some(u32::from(b'"')),
+                value if value == u32::from(b'"') => Some(u32::from(b'\'')),
+                value if java_space(value) => Some(u32::from(b'"')),
+                _ => None,
+            };
+            if let Some(delimiter) = delimiter {
+                encoded.push(delimiter);
+                encoded.push(character);
+                encoded.push(delimiter);
+            } else {
+                encoded.push(character);
+            }
+        }
+    } else {
+        // With at most one kind of quote, the other kind can wrap the whole value. This also
+        // keeps the common space-containing path readable and backwards-compatible.
+        let delimiter = if has_double {
+            Some(u32::from(b'\''))
+        } else if has_single || has_space {
+            Some(u32::from(b'"'))
+        } else {
+            None
+        };
+        if let Some(delimiter) = delimiter {
+            encoded.push(delimiter);
+        }
+        encoded.extend_from_slice(&chars);
+        if let Some(delimiter) = delimiter {
+            encoded.push(delimiter);
+        }
+    }
+    option_os_string(&encoded)
+}
+
 fn java_tool_options(properties: &[OsString]) -> OsString {
     let mut options = env::var_os("JAVA_TOOL_OPTIONS").unwrap_or_default();
     for property in properties {
         if !options.is_empty() {
             options.push(" ");
         }
-        let text = property.to_string_lossy();
-        if text.chars().any(char::is_whitespace) {
-            let quote = if text.contains('"') { '\'' } else { '"' };
-            options.push(quote.to_string());
-            options.push(text.as_ref());
-            options.push(quote.to_string());
-        } else {
-            options.push(text.as_ref());
-        }
+        options.push(quote_java_option(property));
     }
     options
 }
@@ -465,31 +545,13 @@ fn first_free_previous_log(log: &Path) -> PathBuf {
     }
 }
 
-/// Move a log without overwriting an existing file. Windows can refuse a rename while the
-/// launcher still has the file open; a new-file copy is a safe fallback, but the source is
-/// removed only after the complete copy. If that removal fails, the copy is removed too so
-/// the next start retries instead of making duplicate archives.
+/// Move a log without overwriting an existing file. The source is removed only after the
+/// complete copy. If that removal fails, the copy is removed too so the next start retries
+/// instead of making duplicate archives.
 fn preserve_log(source: &Path, destination: &Path) -> bool {
-    if !crate::safe_fs::is_regular_file(source) {
-        return false;
-    }
-    if fs::rename(source, destination).is_ok() {
-        return true;
-    }
-    if fs::symlink_metadata(destination).is_ok() {
-        return false;
-    }
-    let copied = (|| -> std::io::Result<()> {
-        let mut input = File::open(source)?;
-        let mut output = OpenOptions::new().write(true).create_new(true).open(destination)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.flush()
-    })();
-    if copied.is_ok() && fs::remove_file(source).is_ok() {
-        return true;
-    }
-    let _ = fs::remove_file(destination);
-    false
+    // Never use rename here: on Unix it would overwrite an existing destination. The shared
+    // copy-with-create_new operation preserves both files on every failure path.
+    crate::safe_fs::move_without_overwrite(source, destination)
 }
 
 /// The game store that owns a launcher log. Logs are in `store/logs`; older callers and tests
@@ -966,6 +1028,61 @@ mod tests {
         let store = Path::new("parent with spaces").join("Haswell.Test");
         let options = java_tool_options(&launcher_properties(&store, false)).to_string_lossy().into_owned();
         assert!(options.ends_with("\"-Dlauncher.customdir=parent with spaces\""), "{options}");
+    }
+
+    /// A small model of HotSpot's parser, used to test the encoding rather than just its text.
+    fn parse_java_options_for_test(input: &str) -> Vec<String> {
+        let chars: Vec<char> = input.chars().collect();
+        let mut index = 0;
+        let mut parsed = Vec::new();
+        while index < chars.len() {
+            while index < chars.len() && chars[index].is_whitespace() {
+                index += 1;
+            }
+            if index == chars.len() {
+                break;
+            }
+            let mut token = String::new();
+            while index < chars.len() && !chars[index].is_whitespace() {
+                if matches!(chars[index], '\'' | '"') {
+                    let quote = chars[index];
+                    index += 1;
+                    while index < chars.len() && chars[index] != quote {
+                        token.push(chars[index]);
+                        index += 1;
+                    }
+                    assert!(index < chars.len(), "unmatched quote in test encoding");
+                    index += 1;
+                } else {
+                    token.push(chars[index]);
+                    index += 1;
+                }
+            }
+            parsed.push(token);
+            if index < chars.len() {
+                index += 1;
+            }
+        }
+        parsed
+    }
+
+    #[test]
+    fn java_options_preserve_quotes_backslashes_and_whitespace() {
+        let property = OsString::from(r#"-Dlauncher.customdir=C:\Games My "quoted" 'folder' \ server"#);
+        let encoded = quote_java_option(&property).to_string_lossy().into_owned();
+        assert_eq!(parse_java_options_for_test(&encoded), vec![property.to_string_lossy().into_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_options_do_not_lossily_convert_non_utf8_paths() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let property = OsString::from_vec(b"-Dlauncher.customdir=parent with spaces/\xff".to_vec());
+        let encoded = quote_java_option(&property);
+        let mut expected = vec![b'"'];
+        expected.extend_from_slice(property.as_os_str().as_bytes());
+        expected.push(b'"');
+        assert_eq!(encoded.as_os_str().as_bytes(), expected.as_slice());
     }
 
     #[test]
