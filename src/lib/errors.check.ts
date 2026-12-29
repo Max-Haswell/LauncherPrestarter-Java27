@@ -1,5 +1,16 @@
 // Run by `yarn check:types` in CI: a message from the prestarter must get the right explanation and buttons.
-import { canReinstall, canStartOver, canUseInstalled, errorKind, localize, texts } from "./i18n";
+import { canReinstall, canStartOver, canUseInstalled, errorKind, fromSharedLanguage, localize, texts } from "./i18n";
+
+if (
+    fromSharedLanguage("ru-RU") !== "ru" ||
+    fromSharedLanguage("uk_UA") !== "ru" ||
+    fromSharedLanguage("BE") !== "ru" ||
+    fromSharedLanguage("en-GB") !== "en" ||
+    fromSharedLanguage("") !== undefined ||
+    fromSharedLanguage(null) !== undefined
+) {
+    throw new Error("Wrong shared language normalization");
+}
 
 const report = (message: string, kind: string, explanation: RegExp, reinstall: boolean) => {
     if (

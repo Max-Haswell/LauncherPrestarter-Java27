@@ -854,6 +854,19 @@ mod tests {
         format!("jre/bin/{}", if cfg!(windows) { "javaw.exe" } else { "java" })
     }
 
+    fn zip_with_java() -> Vec<u8> {
+        let mut bytes = io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut bytes);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("jre/bin/java", options).unwrap();
+            writer.write_all(b"java").unwrap();
+            writer.finish().unwrap();
+        }
+        bytes.into_inner()
+    }
+
     fn tar_gz(path: &str) -> Vec<u8> {
         let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
         let mut header = tar::Header::new_gnu();
@@ -1304,6 +1317,26 @@ mod tests {
         assert!(result.is_err(), "a full disk must stop extraction: {result:?}");
         assert!(result.unwrap_err().to_string().contains("Not enough disk space"));
         assert!(!extracted, "the entry must not be written after the space check fails");
+    }
+
+    #[test]
+    fn zip_extraction_checks_free_space_for_uncompressed_entries() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-zip-space-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let destination = root.join("unpacked");
+        fs::create_dir_all(&destination).unwrap();
+        let archive = root.join("java.zip");
+        fs::write(&archive, zip_with_java()).unwrap();
+
+        crate::system::pretend_free_space(Some(3));
+        let result = extract_zip(&archive, &destination, &mut |_, _| {});
+        crate::system::pretend_free_space(None);
+        let extracted = destination.join("jre/bin/java").exists();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_err(), "a full disk must stop ZIP extraction: {result:?}");
+        assert!(result.unwrap_err().to_string().contains("Not enough disk space"));
+        assert!(!extracted, "the ZIP entry must not be written after the space check fails");
     }
 
     #[test]

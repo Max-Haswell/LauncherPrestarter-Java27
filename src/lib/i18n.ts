@@ -6,8 +6,11 @@ const STORAGE_KEY = "language";
 
 /** The language chosen in the launcher or here. Languages without a translation get the closest one. */
 export function fromSharedLanguage(code: unknown): Language | undefined {
-    if (typeof code !== "string" || !code) return undefined;
-    return ["ru", "uk", "be"].includes(code) ? "ru" : "en";
+    if (typeof code !== "string" || !code.trim()) return undefined;
+    // The launcher may write a regional locale such as `ru-RU` or `uk_UA`.
+    // Compare its base language just as the browser's `navigator.language` is handled below.
+    const base = code.trim().toLowerCase().split(/[-_]/, 1)[0];
+    return ["ru", "uk", "be"].includes(base) ? "ru" : "en";
 }
 
 /** The player's earlier choice, otherwise the language of the system. */

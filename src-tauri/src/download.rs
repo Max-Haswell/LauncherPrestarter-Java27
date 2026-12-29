@@ -429,6 +429,29 @@ mod tests {
     }
 
     #[test]
+    fn manifest_fetch_rejects_an_oversized_body() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/linux-amd64.json", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let body = vec![b' '; (MAX_MANIFEST_BYTES + 1) as usize];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+
+        let result = fetch_one(&url, Duration::from_secs(2), "");
+        server.join().unwrap();
+        assert!(result.is_err(), "an oversized manifest must be rejected before JSON parsing");
+    }
+
+    #[test]
     fn empty_server_list_is_a_clear_error() {
         let dest = std::env::temp_dir().join(format!("prestarter-test-empty-servers-{}.part", std::process::id()));
         let _ = std::fs::remove_file(&dest);
