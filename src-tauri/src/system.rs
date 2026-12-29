@@ -74,7 +74,7 @@ pub fn lock_instance(store: &Path) -> Option<Option<File>> {
         return Some(None);
     }
     let _ = fs::create_dir_all(store);
-    let file = crate::safe_fs::open_instance_lock(store.join(LOCK_FILE));
+    let file = crate::safe_fs::open_instance_lock(&store.join(LOCK_FILE));
     match file {
         Ok(file) => match file.try_lock() {
             Ok(()) => Some(Some(file)),
