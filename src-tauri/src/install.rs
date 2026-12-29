@@ -1831,5 +1831,6 @@ mod tests {
             m.version = invalid.into();
             m.filename = "jre.zip".into();
             assert!(m.validate().is_err(), "accepted malformed version {invalid}");
+        }
     }
 }
