@@ -92,6 +92,13 @@ class PublishJavaTests(unittest.TestCase):
                 f"jre-27.0.1.1_5-linux-amd64-{hashlib.sha256(archive.read_bytes()).hexdigest()}.tar.gz",
             )
 
+    def test_invalid_version_is_rejected_before_the_api_request(self):
+        with patch.object(publish_java, "open_url") as request:
+            with self.assertRaises(SystemExit):
+                publish_java.find_release("27.0.1/../27.0.2")
+
+        request.assert_not_called()
+
     def test_java_version_cannot_escape_the_output_folder(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

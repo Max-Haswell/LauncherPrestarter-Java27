@@ -345,11 +345,15 @@ fn start_launcher(java_exe: &Path, launcher_file: &Path, args: &[std::ffi::OsStr
     Ok(None)
 }
 
+fn log_parent_is_symlink(log: &Path) -> bool {
+    log.parent().is_some_and(|parent| {
+        fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    })
+}
+
 /// Open the current output without truncating a file that rotation could not preserve.
 fn open_launcher_output(log: &Path) -> std::io::Result<File> {
-    if log.parent().is_some_and(|parent| {
-        fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
-    }) {
+    if log_parent_is_symlink(log) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "The launcher log directory is a symbolic link",
@@ -422,6 +426,10 @@ fn args_of_this_process() -> Vec<std::ffi::OsString> {
 fn rotate_launcher_log(log: &Path) {
     #[cfg(test)]
     if !crate::config::may_touch(store_of_log(log)) {
+        return;
+    }
+    // Rotation also writes through the parent path; check it before creating or moving anything.
+    if log_parent_is_symlink(log) {
         return;
     }
     if let Some(parent) = log.parent() {
@@ -893,6 +901,32 @@ mod tests {
         drop(output);
         assert_eq!(fs::read_to_string(&log).unwrap(), "current output and more");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_does_not_write_through_a_symlinked_log_directory() {
+        let _alone = crate::config::pretend_no_launcher();
+        let root = std::env::temp_dir().join(format!("prestarter-test-rotate-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("store");
+        let outside = root.join("outside");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, store.join("logs")).unwrap();
+        let log = store.join("logs").join(LOG_FILE);
+        fs::write(&log, b"outside current").unwrap();
+        crate::config::pretend_folder_of_its_own(&store);
+
+        rotate_launcher_log(&log);
+
+        let current = fs::read(&log).ok();
+        let previous_exists = outside.join("prestarter-launcher.previous.log").exists();
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(current.as_deref(), Some(&b"outside current"[..]), "rotation must not move an external log");
+        assert!(!previous_exists, "rotation must not create a file in the link target");
     }
 
     #[test]

@@ -29,6 +29,11 @@ pub fn prepare_logs(store: &Path) {
         return;
     }
     let directory = log_dir(store);
+    // Never migrate logs through a link: rename/copy fallback could otherwise write into the
+    // link target outside the game store.
+    if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return;
+    }
     if fs::create_dir_all(&directory).is_err() {
         return;
     }
@@ -245,6 +250,39 @@ pub fn check_free_space(free: Option<u64>, needed: u64) -> Result<()> {
     }
 }
 
+fn release_property<'a>(release: &'a str, key: &str) -> Option<&'a str> {
+    release.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once('=')?;
+        (name.trim() == key).then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// Whether complete platform metadata in a Java `release` file describes this computer.
+/// Older and hand-copied runtimes may omit either property; that legacy metadata is not enough
+/// to prove a mismatch and remains usable. A complete, explicitly different platform is not.
+fn release_platform_matches(release: &str) -> bool {
+    let (Some(os), Some(arch)) = (
+        release_property(release, "OS_NAME"),
+        release_property(release, "OS_ARCH"),
+    ) else {
+        return true;
+    };
+    let os = os.to_ascii_lowercase();
+    let os_matches = match std::env::consts::OS {
+        "windows" => os == "windows" || os.starts_with("windows "),
+        "linux" => os == "linux",
+        "macos" => matches!(os.as_str(), "darwin" | "mac os x" | "macos"),
+        _ => true,
+    };
+    let arch = arch.to_ascii_lowercase();
+    let arch_matches = match std::env::consts::ARCH {
+        "x86_64" => arch == "x86_64" || arch == "amd64",
+        "aarch64" => arch == "aarch64" || arch == "arm64",
+        current => arch.as_str() == current,
+    };
+    os_matches && arch_matches
+}
+
 /// The Java home inside `updates/jre-27*` of a folder, e.g. `C:\Games\Haswell.Test`.
 /// Candidates are tried from newest to oldest: an incomplete newest folder must not hide an
 /// older runtime that can actually be started. The returned path is the real Java home, so the
@@ -267,7 +305,7 @@ fn compatible_java_release(home: &Path) -> bool {
             .next()
             .and_then(|part| part.parse::<u32>().ok())
             == Some(crate::config::JAVA_FEATURE_VERSION)
-    })
+    }) && release_platform_matches(&release)
 }
 
 pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
@@ -577,6 +615,7 @@ pub fn same_java(java_home: &Path, offered: &crate::download::Manifest) -> bool 
         return false;
     };
     java_release_version(&release).is_some_and(|version| versions_match(&version, &offered.version))
+        && release_platform_matches(&release)
 }
 
 /// Append a line with the time and version to `logs/prestarter.log`.
@@ -610,8 +649,11 @@ fn append_line(store: &Path, name: &str, too_big: bool, message: &str) {
     }
     let directory = log_dir(store);
     let path = directory.join(name);
-    let _ = fs::create_dir_all(&directory);
     // The logs directory itself must not redirect all subsequent writes elsewhere.
+    if fs::symlink_metadata(&directory).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let _ = fs::create_dir_all(&directory);
     if fs::symlink_metadata(&directory).is_ok_and(|m| m.file_type().is_symlink()) {
         return;
     }
@@ -740,6 +782,29 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(contents, original, "a log link must not truncate or append to its target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_logs_does_not_migrate_through_a_symlinked_directory() {
+        let _alone = crate::config::pretend_no_launcher();
+        let root = std::env::temp_dir().join(format!("prestarter-test-log-dir-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join(PRESTARTER_LOG), b"legacy").unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), root.join(LOG_DIR)).unwrap();
+        crate::config::pretend_folder_of_its_own(&root);
+
+        prepare_logs(&root);
+
+        let source_contents = fs::read(root.join(PRESTARTER_LOG)).ok();
+        let outside_log = root.join("outside").join(PRESTARTER_LOG);
+        let outside_exists = outside_log.exists();
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(!outside_exists, "a legacy log must not be moved into the link target");
+        assert_eq!(source_contents.as_deref(), Some(&b"legacy"[..]), "the source log must remain in the store");
     }
 
     #[test]
@@ -878,6 +943,41 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
 
         assert!(!same, "a malformed release file must not prove a version match");
+    }
+
+    #[test]
+    fn rejects_a_runtime_with_different_platform_metadata() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-platform-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let older = root.join("updates").join("jre-27.0.1-winX64");
+        let newer = root.join("updates").join("jre-27.0.2-winX64");
+        for home in [&older, &newer] {
+            let executable = crate::runner::java_executable_file(home);
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(executable, b"java").unwrap();
+        }
+        // Missing platform properties are retained for old hand-copied runtimes.
+        fs::write(older.join("release"), "JAVA_VERSION=\"27.0.1\"\n").unwrap();
+        let wrong_os = if cfg!(windows) { "Linux" } else { "Windows" };
+        let wrong_arch = if cfg!(target_arch = "aarch64") { "x86_64" } else { "aarch64" };
+        fs::write(
+            newer.join("release"),
+            format!("JAVA_VERSION=\"27.0.2\"\nOS_NAME=\"{wrong_os}\"\nOS_ARCH=\"{wrong_arch}\"\n"),
+        )
+        .unwrap();
+        let offered = crate::download::Manifest {
+            version: "27.0.2".into(),
+            filename: "jre.tar.gz".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+
+        let discovered = find_java_in(&root);
+        let same = same_java(&newer, &offered);
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(discovered, Some(older), "a different platform must not hide an older usable runtime");
+        assert!(!same, "the same Java version on another platform is not a match");
     }
 
     #[test]

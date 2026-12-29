@@ -521,6 +521,21 @@ fn starts_with_a_copy_of_the_exe_beside_an_installed_launcher() {
 }
 
 #[test]
+fn existing_java_keeps_the_installed_launcher_copy_context() {
+    let s = Scene::new("existing-copy-context");
+    let home = s.stray_java("27.0.1.1");
+    s.system_java("27.0.0.1");
+    // A damaged archive makes an attempted download visible. The existing runtime must be
+    // reused with the same launcher-copy context as every other start.
+    s.offer("27.0.1.1", true);
+
+    s.start(false, false, true).unwrap();
+
+    assert!(s.command().starts_with(&s.program(&home)), "{}", s.command());
+    assert!(s.command().contains(&format!("-jar {}", s.copy().display())), "{}", s.command());
+}
+
+#[test]
 fn decides_which_java_in_use_may_stay() {
     let s = Scene::new("in-use");
     let target = s.our_folder("27.0.1.1");

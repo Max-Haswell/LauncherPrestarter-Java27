@@ -56,7 +56,11 @@ def valid_java_version(version):
 
 def find_release(version):
     if version:
-        with open_url(f"{API}/tags/{urllib.parse.quote(version)}") as response:
+        # Validate before using the value in a URL. In particular, a slash must never be able
+        # to change the API path and select a different release.
+        if not valid_java_version(version):
+            sys.exit(f"{version} is not a valid Java {FEATURE} version")
+        with open_url(f"{API}/tags/{urllib.parse.quote(version, safe='')}") as response:
             release = json.load(response)
     else:
         with open_url(f"{API}?per_page=30") as response:

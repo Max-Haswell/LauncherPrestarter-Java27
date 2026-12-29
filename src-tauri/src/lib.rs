@@ -532,7 +532,7 @@ fn launch_with_existing_java(
     wait_for_the_window(min_time.saturating_sub(started.elapsed()));
     let log = launcher_log(store);
     system::log(store, &format!("Starting with the existing Java in {}", java_home.display()));
-    match runner::spawn_existing_launcher(java_home, None, &log, ours_failed) {
+    match runner::spawn_existing_launcher(java_home, system, &log, ours_failed) {
         Ok(_) => Ok(()),
         Err(e) => {
             system::log(store, &format!("The launcher could not be started with the existing Java in {}: {e:#}", java_home.display()));
@@ -678,6 +678,9 @@ fn open_logs(app_handle: tauri::AppHandle) -> Result<(), String> {
     }
     system::prepare_logs(&store);
     let logs = system::log_dir(&store);
+    if std::fs::symlink_metadata(&logs).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err("The logs directory is a symbolic link".to_string());
+    }
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     app_handle
         .opener()
