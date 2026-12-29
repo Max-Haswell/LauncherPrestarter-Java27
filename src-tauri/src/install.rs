@@ -1335,7 +1335,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
 
         assert!(result.is_err(), "a full disk must stop ZIP extraction: {result:?}");
-        assert!(result.unwrap_err().to_string().contains("Not enough disk space"));
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("Not enough disk space"), "{error:#}");
         assert!(!extracted, "the ZIP entry must not be written after the space check fails");
     }
 
