@@ -223,6 +223,13 @@ pub fn installed(store: &Path) -> Option<Installed> {
     if !crate::config::may_touch(store) {
         return None;
     }
+    // `java_home_in` deliberately permits internal links, but an intermediate store/updates
+    // link would make the lexical installation path point at an external runtime.
+    if !crate::safe_fs::is_regular_directory(store)
+        || !crate::safe_fs::is_regular_directory(&store.join("updates"))
+    {
+        return None;
+    }
     let json = crate::safe_fs::read(&store.join(CURRENT_FILE)).ok()?;
     let manifest: Manifest = serde_json::from_slice(&json).ok()?;
     manifest.validate().ok()?;
@@ -230,7 +237,9 @@ pub fn installed(store: &Path) -> Option<Installed> {
     let java_home = java_home_in(&root)?;
     // An installation that was never finished is no installation. Check both locations so
     // interrupted installations made by older versions are still recognized on macOS.
-    if java_home.join(UNFINISHED_FILE).exists() || root.join(UNFINISHED_FILE).exists() {
+    // A dangling symlink is still an entry left by an interrupted installation. `exists()`
+    // would follow it and mistake that entry for an absent marker.
+    if !path_is_absent(&java_home.join(UNFINISHED_FILE)) || !path_is_absent(&root.join(UNFINISHED_FILE)) {
         return None;
     }
     Some(Installed {
@@ -245,6 +254,14 @@ pub fn remembered(store: &Path) -> Option<Installed> {
     // The checks see their scenes and nothing else on this computer.
     #[cfg(test)]
     if !crate::config::may_touch(store) {
+        return None;
+    }
+    // Keep remembering an owned path when `updates` is absent (cleanup of a stale manifest),
+    // but never derive an ownership path through a link to another directory.
+    let updates = store.join("updates");
+    if !crate::safe_fs::is_regular_directory(store)
+        || (!path_is_absent(&updates) && !crate::safe_fs::is_regular_directory(&updates))
+    {
         return None;
     }
     let json = crate::safe_fs::read(&store.join(CURRENT_FILE)).ok()?;
@@ -564,9 +581,9 @@ fn partial_file(store: &Path, manifest: &Manifest) -> PathBuf {
 /// installed itself. Java of a launcher installed on this computer is not ours to move.
 pub fn may_stay_in_use(store: &Path, target: &Path) -> bool {
     let updates = store.join("updates");
-    if !fs::symlink_metadata(&updates).is_ok_and(|metadata| {
-        metadata.is_dir() && !metadata.file_type().is_symlink()
-    }) {
+    if !crate::safe_fs::is_regular_directory(store)
+        || !crate::safe_fs::is_regular_directory(&updates)
+    {
         return false;
     }
     let Ok(entries) = fs::read_dir(updates) else {
@@ -1419,6 +1436,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn installed_does_not_follow_store_or_updates_links() {
+        let (store, _alone) = temp_store("installed-links");
+        let body = tar_gz(&java_path());
+        let offered = manifest(&body);
+        fs::create_dir_all(&store).unwrap();
+        let root = java_dir(&store, &offered);
+        let executable = crate::runner::java_executable_file(&root);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        fs::write(store.join(CURRENT_FILE), serde_json::to_vec(&offered).unwrap()).unwrap();
+        assert!(installed(&store).is_some(), "the regular installation is the control case");
+
+        let store_link = store.with_extension("store-link");
+        std::os::unix::fs::symlink(&store, &store_link).unwrap();
+        let through_store = installed(&store_link);
+
+        let updates = store.join("updates");
+        let external = store.with_extension("external-updates");
+        fs::rename(&updates, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &updates).unwrap();
+        let through_updates = installed(&store);
+
+        crate::config::pretend_folder_of_its_own_end();
+        let _ = fs::remove_file(&store_link);
+        let _ = fs::remove_dir_all(&store);
+        let _ = fs::remove_dir_all(&external);
+
+        assert!(through_store.is_none(), "a symlinked store must not adopt its Java");
+        assert!(through_updates.is_none(), "a symlinked updates folder must not adopt external Java");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn install_rejects_a_symlinked_updates_folder() {
         let (store, _alone) = temp_store("updates-link");
         let outside = store.with_extension("outside");
@@ -1486,6 +1536,23 @@ mod tests {
         assert!(installed(&store).is_none(), "an interrupted macOS installation is not usable");
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_rejects_a_dangling_unfinished_marker_link() {
+        let (store, _alone) = temp_store("unfinished-link");
+        let body = tar_gz(&java_path());
+        let offered = manifest(&body);
+        run(&store, body, &offered).unwrap();
+        let home = installed(&store).unwrap().java_home;
+        std::os::unix::fs::symlink("missing-marker-target", home.join(UNFINISHED_FILE)).unwrap();
+
+        let discovered = installed(&store);
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&store).unwrap();
+
+        assert!(discovered.is_none(), "a dangling marker link must still mean unfinished");
     }
 
     #[test]

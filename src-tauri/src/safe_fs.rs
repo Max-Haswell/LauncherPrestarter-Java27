@@ -44,6 +44,12 @@ pub(crate) fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
+pub(crate) fn is_regular_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink()
+    })
+}
+
 /// A hard link is not a symbolic link: `O_NOFOLLOW` cannot protect the other directory
 /// entry which names the same inode. Refuse such files before an in-place writer changes
 /// their contents. The check is done on the opened file, so a check/open race cannot hide a

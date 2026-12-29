@@ -287,9 +287,9 @@ fn compatible_java_release(home: &Path) -> bool {
 
 pub fn find_java_in(dir: &Path) -> Option<std::path::PathBuf> {
     let updates = dir.join("updates");
-    if !fs::symlink_metadata(&updates).is_ok_and(|metadata| {
-        metadata.is_dir() && !metadata.file_type().is_symlink()
-    }) {
+    if !crate::safe_fs::is_regular_directory(dir)
+        || !crate::safe_fs::is_regular_directory(&updates)
+    {
         return None;
     }
     let mut names = Vec::new();
@@ -913,6 +913,27 @@ mod tests {
         assert_eq!(discovered, None, "a symlinked updates folder must not expose an external Java");
         assert_eq!(legacy_discovered, None, "a symlinked store must not expose an external Java");
         assert!(owned_folders.is_empty(), "cleanup/discovery must not scan a symlinked updates folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_store_is_not_scanned_for_updates_java() {
+        let root = std::env::temp_dir().join(format!("prestarter-test-store-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("store");
+        let home = store.join("updates").join(format!("jre-27.0.1.1-{}", crate::config::java_dir_suffix()));
+        let executable = crate::runner::java_executable_file(&home);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"java").unwrap();
+        let store_link = root.join("store-link");
+        std::os::unix::fs::symlink(&store, &store_link).unwrap();
+
+        let discovered = find_java_in(&store_link);
+        let owned_folders = crate::runner::our_java_folders(&store_link);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(discovered, None, "a symlinked store must not expose updates Java");
+        assert!(owned_folders.is_empty(), "owned-Java discovery must not scan through a store link");
     }
 
     #[test]

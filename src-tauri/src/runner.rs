@@ -455,9 +455,9 @@ fn own_java_name(name: &str) -> bool {
 /// The Java of this prestarter in `updates` that is still there, if any.
 pub fn our_java_folders(store: &Path) -> Vec<PathBuf> {
     let updates = store.join("updates");
-    if !fs::symlink_metadata(&updates).is_ok_and(|metadata| {
-        metadata.is_dir() && !metadata.file_type().is_symlink()
-    }) {
+    if !crate::safe_fs::is_regular_directory(store)
+        || !crate::safe_fs::is_regular_directory(&updates)
+    {
         return Vec::new();
     }
     let Ok(entries) = fs::read_dir(updates) else {
@@ -517,7 +517,10 @@ pub fn remove_java_in_use(store: &Path, java_home: &Path) {
         if !updates_present {
             return;
         }
-        let (Ok(canonical_updates), Some(parent)) = (ours.canonicalize(), root.parent()) else {
+        let Some(parent) = root.parent() else {
+            return;
+        };
+        let Ok(canonical_updates) = ours.canonicalize() else {
             return;
         };
         let Ok(canonical_parent) = parent.canonicalize() else {
