@@ -99,6 +99,18 @@ class PublishJavaTests(unittest.TestCase):
 
         request.assert_not_called()
 
+    def test_https_download_rejects_plaintext_and_downgrade_redirects(self):
+        with patch.object(publish_java.urllib.request, "build_opener") as opener:
+            with self.assertRaises(ValueError):
+                publish_java.open_url("http://example.test/java.tar.gz")
+            opener.assert_not_called()
+
+        handler = publish_java.HTTPSRedirectHandler()
+        with self.assertRaises(publish_java.urllib.error.URLError):
+            handler.redirect_request(
+                None, None, 302, "Found", {}, "http://example.test/java.tar.gz"
+            )
+
     def test_java_version_cannot_escape_the_output_folder(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -22,6 +22,7 @@ import re
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -38,8 +39,21 @@ PLATFORMS = {
 }
 
 
+class HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not let an HTTPS release/asset URL redirect to plaintext HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme.lower() != "https":
+            raise urllib.error.URLError(f"Refusing insecure Java download redirect: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def open_url(url):
-    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "publish-java"}), timeout=60)
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"Only an HTTPS Java download URL is allowed: {url}")
+    opener = urllib.request.build_opener(HTTPSRedirectHandler)
+    return opener.open(urllib.request.Request(url, headers={"User-Agent": "publish-java"}), timeout=60)
 
 
 def version_key(tag):

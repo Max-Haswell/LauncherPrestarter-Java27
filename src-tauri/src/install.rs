@@ -1046,13 +1046,15 @@ mod tests {
         let manifest_after = fs::read(&manifest_path).unwrap();
         let new_runtime = new_root.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" });
         let old_runtime = old_root.join("bin").join(if cfg!(windows) { "javaw.exe" } else { "java" });
+        let new_runtime_present = new_runtime.is_file();
+        let old_runtime_present = old_runtime.is_file();
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(&store).unwrap();
 
         assert!(error.to_string().contains("injected manifest write failure"), "{error}");
         assert_eq!(manifest_after, before, "the original manifest must survive a failed rollback");
-        assert!(new_runtime.is_file(), "the new runtime must be restored after recovery");
-        assert!(old_runtime.is_file(), "the previous runtime must not be deleted");
+        assert!(new_runtime_present, "the new runtime must be restored after recovery: {}", new_runtime.display());
+        assert!(old_runtime_present, "the previous runtime must not be deleted: {}", old_runtime.display());
     }
 
     /// Drop the connection in the middle of the file, then serve the requested rest.
@@ -1379,6 +1381,57 @@ mod tests {
         assert!(!store.join(CURRENT_FILE).exists(), "a stray runtime is not adopted as our installation");
         crate::config::pretend_folder_of_its_own_end();
         fs::remove_dir_all(store).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_a_symlinked_updates_folder() {
+        let (store, _alone) = temp_store("updates-link");
+        let outside = store.with_extension("outside");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(store.join("updates").parent().unwrap()).unwrap();
+        fs::create_dir_all(outside.join("updates")).unwrap();
+        std::os::unix::fs::symlink(outside.join("updates"), store.join("updates")).unwrap();
+        let body = tar_gz(&java_path());
+        let offered = manifest(&body);
+
+        let result = run(&store, body, &offered);
+        let target = java_dir(&outside, &offered);
+        let created_outside = target.exists();
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&store).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+
+        assert!(result.is_err(), "a symlinked updates folder must be rejected");
+        assert!(!created_outside, "installation must not write through the updates symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_a_symlinked_owned_target() {
+        let (store, _alone) = temp_store("target-link");
+        let body = tar_gz(&java_path());
+        let offered = manifest(&body);
+        let target = java_dir(&store, &offered);
+        let outside = store.with_extension("outside");
+        let _ = fs::remove_dir_all(&outside);
+        let executable = crate::runner::java_executable_file(&outside);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"outside").unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        fs::write(store.join(CURRENT_FILE), serde_json::to_vec(&offered).unwrap()).unwrap();
+
+        let result = run(&store, body, &offered);
+        let link_preserved = fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let outside_preserved = executable.is_file();
+        crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(&store).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+
+        assert!(result.is_err(), "a symlink is not a regular owned Java directory");
+        assert!(link_preserved, "the rejected target link must remain in place");
+        assert!(outside_preserved, "the external runtime must not be changed");
     }
 
     #[test]
