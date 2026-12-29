@@ -2,7 +2,8 @@ name: Build and release (All Platforms)
 
 on:
   # A normal push to an Arena development branch produces a new release after a
-  # successful build. The version commit uses [skip ci] to prevent a release loop.
+  # successful build. Do not put [skip ci] on change commits: GitHub would suppress
+  # this trigger. Only the workflow's version commit uses [skip ci] to prevent a loop.
   push:
     branches:
       - 'arena/**'
