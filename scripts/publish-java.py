@@ -88,8 +88,10 @@ def valid_java_version(version):
     """Match the version grammar accepted by the prestarter manifest validator."""
     if not isinstance(version, str) or re.fullmatch(r"[A-Za-z0-9._+-]+", version) is None:
         return False
-    feature = re.split(r"[.+_-]", version, 1)[0]
-    return feature.isdigit() and int(feature) == FEATURE
+    parts = re.split(r"[.+_-]", version)
+    feature = parts[0]
+    # Keep the same non-empty-component grammar as Manifest::validate in the Rust client.
+    return all(parts) and feature.isdigit() and int(feature) == FEATURE
 
 
 def find_release(version):

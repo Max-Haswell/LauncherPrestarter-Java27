@@ -243,6 +243,14 @@ class PublishJavaTests(unittest.TestCase):
                 f"jre-27.0.1.1_5-linux-amd64-{hashlib.sha256(archive.read_bytes()).hexdigest()}.tar.gz",
             )
 
+    def test_version_grammar_matches_the_rust_manifest_validator(self):
+        for valid in ("27", "27+36", "27.0.1.1+5", "27.0.1.1_5", "27.0.1.1-5"):
+            with self.subTest(valid=valid):
+                self.assertTrue(publish_java.valid_java_version(valid))
+        for invalid in ("27.0.1.1+", "27.0.1.1-", "27..0", "27.", "27/../../escaped"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(publish_java.valid_java_version(invalid))
+
     def test_invalid_version_is_rejected_before_the_api_request(self):
         with patch.object(publish_java, "open_url") as request:
             with self.assertRaises(SystemExit):

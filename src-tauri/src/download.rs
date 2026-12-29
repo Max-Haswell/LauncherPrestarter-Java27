@@ -31,8 +31,11 @@ impl Manifest {
         if feature.and_then(|v| v.parse::<u32>().ok()) != Some(JAVA_FEATURE_VERSION) {
             bail!("Server offers Java {}, but Java {JAVA_FEATURE_VERSION} is required", self.version);
         }
-        // The version becomes a part of a folder name.
-        if !self.version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)) {
+        // The version becomes a part of a folder name. Empty components are not Java versions;
+        // in particular, do not let `27.0.1.1+` look like a version without build metadata.
+        if !self.version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+            || self.version.split(['.', '+', '-', '_']).any(|part| part.is_empty())
+        {
             bail!("Invalid Java version: {}", self.version);
         }
         if self.filename.contains(['/', '\\', ':', '?', '#'])
@@ -254,22 +257,36 @@ pub fn verify_file(path: &Path, manifest: &Manifest) -> Result<()> {
 /// descriptor for verification and extraction prevents a path replacement between those two
 /// operations from substituting different, unverified bytes.
 pub(crate) fn verify_file_handle(file: &mut File, manifest: &Manifest) -> Result<()> {
+    // Reject an ordinary size mismatch without walking the whole file. The bounded read below
+    // still handles a file that grows after this metadata check.
+    if file.metadata()?.len() != manifest.size {
+        bail!(DAMAGED);
+    }
     file.seek(SeekFrom::Start(0))?;
+    let read_limit = manifest.size.checked_add(1).ok_or_else(|| anyhow!(DAMAGED))?;
+    let (size, hasher) = hash_reader(&mut *file, read_limit)?;
+    if size != manifest.size || !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(&manifest.sha256) {
+        bail!(DAMAGED);
+    }
+    Ok(())
+}
+
+/// Hash at most `limit` bytes without allocating the input. The caller chooses `expected + 1`
+/// when it needs to distinguish an exact-length input from an oversized one.
+fn hash_reader(reader: impl Read, limit: u64) -> Result<(u64, Sha256)> {
     let mut hasher = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     let mut size: u64 = 0;
+    let mut limited = reader.take(limit);
     loop {
-        let n = file.read(&mut buffer)?;
+        let n = limited.read(&mut buffer)?;
         if n == 0 {
             break;
         }
         size += n as u64;
         hasher.update(&buffer[..n]);
     }
-    if size != manifest.size || !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(&manifest.sha256) {
-        bail!(DAMAGED);
-    }
-    Ok(())
+    Ok((size, hasher))
 }
 
 fn real_download_file(
@@ -330,19 +347,16 @@ fn download_attempt(
     file: &mut File,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
-    let mut hasher = Sha256::new();
     let mut buffer = [0; 64 * 1024];
-    let mut downloaded: u64 = 0;
 
-    file.seek(SeekFrom::Start(0))?;
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        downloaded += n as u64;
-        hasher.update(&buffer[..n]);
+    // An oversized stale partial is never useful: truncate it before reading or hashing it.
+    if file.metadata()?.len() > manifest.size {
+        restart(file)?;
     }
+    file.seek(SeekFrom::Start(0))?;
+    let read_limit = manifest.size.checked_add(1).ok_or_else(|| anyhow!("Download is too large"))?;
+    let (existing, mut hasher) = hash_reader(&mut *file, read_limit)?;
+    let mut downloaded = existing;
     if downloaded > manifest.size {
         restart(file)?;
         hasher = Sha256::new();
@@ -436,6 +450,62 @@ mod tests {
         assert_eq!(read_limited(&b"1234"[..], 4).unwrap(), b"1234");
         let error = read_limited(&b"12345"[..], 4).unwrap_err();
         assert!(error.to_string().contains("larger than 4 bytes"), "{error}");
+    }
+
+    #[test]
+    fn bounded_hash_reader_stops_at_the_limit() {
+        let mut input = std::io::Cursor::new(b"0123456789".to_vec());
+        let (size, hasher) = hash_reader(&mut input, 5).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(input.position(), 5, "the reader must not consume bytes beyond the limit");
+        assert_eq!(format!("{:x}", hasher.finalize()), format!("{:x}", Sha256::digest(b"01234")));
+    }
+
+    #[test]
+    fn oversized_partial_is_restarted_before_download() {
+        use std::{
+            fs,
+            io::{Read as _, Write as _},
+            net::TcpListener,
+            thread,
+        };
+
+        let body = b"0123456789".to_vec();
+        let manifest = Manifest {
+            version: "27.0.1.1".into(),
+            filename: "jre.tar.gz".into(),
+            size: body.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&body)),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_body = body.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let count = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..count]).to_ascii_lowercase();
+            assert!(!request.contains("range:"), "an oversized partial must start from byte zero");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&server_body).unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!("prestarter-test-oversized-partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("java.part");
+        fs::write(&dest, vec![b'x'; body.len() + 1]).unwrap();
+        let result = real_download_file(&[url.as_str()], &manifest, &dest, true, &mut |_, _| {});
+        server.join().unwrap();
+        let contents = fs::read(&dest).ok();
+        fs::remove_dir_all(&root).unwrap();
+
+        result.unwrap();
+        assert_eq!(contents.as_deref(), Some(&body[..]));
     }
 
     #[test]

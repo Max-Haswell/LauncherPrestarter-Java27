@@ -559,13 +559,18 @@ pub fn java_release_version(release: &str) -> Option<String> {
     })
 }
 
-/// Split a Java version into its base and optional build metadata. Both `+` and `_`
+/// Split a Java version into its base and optional build metadata. `+`, `_` and `-`
 /// spellings occur in release files and server manifests.
 fn version_parts(version: &str) -> (&str, Option<String>) {
-    if let Some(index) = version.find(['+', '_']) {
+    if let Some(index) = version.find(['+', '_', '-']) {
         (
             &version[..index],
-            Some(version[index + 1..].replace('_', "+").to_ascii_lowercase()),
+            Some(
+                version[index + 1..]
+                    .replace('_', "+")
+                    .replace('-', "+")
+                    .to_ascii_lowercase(),
+            ),
         )
     } else {
         (version, None)
@@ -580,8 +585,11 @@ pub fn versions_match(existing: &str, offered: &str) -> bool {
     let (offered_base, offered_build) = version_parts(offered);
     existing_base == offered_base
         && match (existing_build, offered_build) {
-            (Some(existing), Some(offered)) => existing == offered,
-            _ => true,
+            (Some(existing), Some(offered)) => {
+                !existing.is_empty() && !offered.is_empty() && existing == offered
+            }
+            (Some(build), None) | (None, Some(build)) => !build.is_empty(),
+            (None, None) => true,
         }
 }
 
@@ -836,7 +844,12 @@ mod tests {
         assert!(versions_match("27.0.1.1", "27.0.1.1+5"));
         assert!(versions_match("27.0.1.1+5", "27.0.1.1"));
         assert!(versions_match("27.0.1.1+5", "27.0.1.1_5"));
+        assert!(versions_match("27.0.1.1-5", "27.0.1.1+5"));
+        assert!(versions_match("27.0.1.1", "27.0.1.1-5"));
+        assert!(!versions_match("27.0.1.1-5", "27.0.1.1-6"));
         assert!(!versions_match("27.0.1.1+5", "27.0.1.1+6"));
+        assert!(!versions_match("27.0.1.1+", "27.0.1.1"));
+        assert!(!versions_match("27.0.1.1+", "27.0.1.1+"));
         assert!(!versions_match("27.0.1.1", "27.0.2"));
     }
 

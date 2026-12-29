@@ -217,9 +217,9 @@ pub(crate) fn ensure_directory(path: &Path) -> Result<()> {
 
 /// `updates/jre-<version without build number>-<platform>` inside the store.
 fn java_dir(store: &Path, manifest: &Manifest) -> PathBuf {
-    // Both spellings occur in server manifests and Java release files. Build metadata does
-    // not identify a different installation directory.
-    let version = manifest.version.split(['+', '_']).next().unwrap_or_default();
+    // All supported build spellings occur in server manifests and Java release files. Build
+    // metadata does not identify a different installation directory.
+    let version = manifest.version.split(['+', '_', '-']).next().unwrap_or_default();
     store.join("updates").join(format!("jre-{version}-{}", java_dir_suffix()))
 }
 
@@ -667,14 +667,25 @@ fn directory_has_no_files(dir: &Path) -> bool {
 /// Find the installation root without rejecting harmless archive metadata such as
 /// `__MACOSX`. If more than one Java installation is present, refuse to guess.
 fn java_archive_root(dir: &Path) -> io::Result<Option<PathBuf>> {
-    if java_home_in(dir).is_some() {
-        return Ok(Some(dir.to_path_buf()));
-    }
+    let mut pending = vec![dir.to_path_buf()];
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && java_home_in(&entry.path()).is_some() {
-            candidates.push(entry.path());
+    let mut seen = std::collections::HashSet::new();
+    while let Some(directory) = pending.pop() {
+        if let Some(home) = java_home_in(&directory) {
+            // A macOS runtime is found both at its archive root and at Contents/Home. Count
+            // that runtime once, while still looking for a different nested runtime.
+            let root = crate::runner::java_root(&home).to_path_buf();
+            if seen.insert(root.clone()) {
+                candidates.push(root);
+            }
+        }
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            // Do not follow archive symlinks while discovering runtimes. Extraction has already
+            // validated their targets; following them here could inspect files outside dest.
+            if entry.file_type()?.is_dir() && entry.file_name() != std::ffi::OsStr::new("__MACOSX") {
+                pending.push(entry.path());
+            }
         }
     }
     match candidates.len() {
@@ -735,6 +746,12 @@ fn extract_zip(archive: &Path, dest: &Path, progress: &mut Progress) -> Result<(
     extract_zip_from(&mut file, dest, progress)
 }
 
+fn zip_entry_read_limit(expected: u64) -> Result<u64> {
+    expected
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("ZIP entry is too large to verify its uncompressed size"))
+}
+
 fn extract_zip_from(archive: &mut File, dest: &Path, progress: &mut Progress) -> Result<()> {
     let mut zip = ZipArchive::new(archive)?;
     let total = zip.len() as u64;
@@ -751,6 +768,7 @@ fn extract_zip_from(archive: &mut File, dest: &Path, progress: &mut Progress) ->
             fs::create_dir_all(path)?;
         } else {
             let expected = entry.size();
+            let read_limit = zip_entry_read_limit(expected)?;
             // A compressed archive can expand far beyond its own size. Check the actual
             // free space before every file instead of relying only on the pre-install estimate.
             check_free_space(free_space(dest), expected)
@@ -762,7 +780,7 @@ fn extract_zip_from(archive: &mut File, dest: &Path, progress: &mut Progress) ->
             // Also enforce the central-directory size while decompressing. A malformed ZIP
             // must not write an unbounded stream merely because its declared size is small.
             let copied = {
-                let mut limited = (&mut entry).take(expected.saturating_add(1));
+                let mut limited = (&mut entry).take(read_limit);
                 io::copy(&mut limited, &mut output)?
             };
             if copied != expected {
@@ -1390,6 +1408,12 @@ mod tests {
         assert!(!extracted, "the entry must not be written after the space check fails");
     }
 
+    #[test]
+    fn zip_entry_limit_rejects_overflow() {
+        assert_eq!(zip_entry_read_limit(4).unwrap(), 5);
+        assert!(zip_entry_read_limit(u64::MAX).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn zip_extraction_drops_special_permission_bits() {
@@ -1483,6 +1507,20 @@ mod tests {
 
         assert_eq!(java_archive_root(&store).unwrap(), Some(java_root));
         crate::config::pretend_folder_of_its_own_end();
+        fs::remove_dir_all(store).unwrap();
+    }
+
+    #[test]
+    fn archive_with_root_and_nested_java_is_rejected() {
+        let (store, _alone) = temp_store("archive-multiple-java");
+        fs::create_dir_all(store.join("bin")).unwrap();
+        fs::write(store.join("bin").join("java"), b"root java").unwrap();
+        let nested = store.join("nested/jre");
+        fs::create_dir_all(nested.join("bin")).unwrap();
+        fs::write(nested.join("bin").join("java"), b"nested java").unwrap();
+
+        let error = java_archive_root(&store).unwrap_err();
+        assert!(error.to_string().contains("multiple Java"), "{error}");
         fs::remove_dir_all(store).unwrap();
     }
 
@@ -1773,8 +1811,11 @@ mod tests {
         plus.version = "27.0.1.1+5".into();
         let mut underscore = plus.clone();
         underscore.version = "27.0.1.1_5".into();
+        let mut dashed = plus.clone();
+        dashed.version = "27.0.1.1-5".into();
 
         assert_eq!(java_dir(store, &plus), java_dir(store, &underscore));
+        assert_eq!(java_dir(store, &plus), java_dir(store, &dashed));
         assert!(java_dir(store, &underscore).ends_with(format!("jre-27.0.1.1-{}", java_dir_suffix())));
     }
 
@@ -1786,5 +1827,9 @@ mod tests {
         m.version = "27".into();
         m.filename = "../jre.zip".into();
         assert!(m.validate().is_err());
+        for invalid in ["27.0.1.1+", "27.0.1.1-", "27..0", "27."] {
+            m.version = invalid.into();
+            m.filename = "jre.zip".into();
+            assert!(m.validate().is_err(), "accepted malformed version {invalid}");
     }
 }
