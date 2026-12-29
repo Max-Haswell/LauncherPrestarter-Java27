@@ -482,12 +482,50 @@ pub fn remove_java_in_use(store: &Path, java_home: &Path) {
     // macOS archives keep the executable in Contents/Home; cleanup still names the Java root.
     let root = java_root(java_home);
     let ours = store.join("updates");
+    // A lexical parent comparison is not enough: `store/updates` can itself be a symlink to
+    // another directory, and removing through it would delete files outside the game store.
+    let regular_directory = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir() && !metadata.file_type().is_symlink()
+        })
+    };
+    if !regular_directory(store) {
+        return;
+    }
+    let updates_present = match fs::symlink_metadata(&ours) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
+        Ok(_) => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return,
+    };
     // Only a Java folder of this prestarter, lying directly in `updates`, is ever removed.
     if root.parent() != Some(ours.as_path()) {
         return;
     }
     if !root.file_name().and_then(|name| name.to_str()).is_some_and(own_java_name) {
         return;
+    }
+    let absent = match fs::symlink_metadata(root) {
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => return,
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return,
+    };
+    if !absent {
+        // The lexical parent check alone follows an intermediate `updates` link. Compare the
+        // resolved directories as well, and never try to clean a missing runtime through one.
+        if !updates_present {
+            return;
+        }
+        let (Ok(canonical_updates), Some(parent)) = (ours.canonicalize(), root.parent()) else {
+            return;
+        };
+        let Ok(canonical_parent) = parent.canonicalize() else {
+            return;
+        };
+        if canonical_parent != canonical_updates {
+            return;
+        }
     }
     // The name alone is not proof of ownership: a launcher may have installed its own Java in
     // the same directory. `remembered` validates the manifest and derives the same Java root.
@@ -497,8 +535,7 @@ pub fn remove_java_in_use(store: &Path, java_home: &Path) {
     if remembered.java_home.as_path() != root {
         return;
     }
-    let absent = matches!(fs::symlink_metadata(root), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
-    if fs::remove_dir_all(root).is_ok() || absent {
+    if absent || fs::remove_dir_all(root).is_ok() {
         let _ = fs::remove_file(store.join(OUR_JAVA_FILE));
     }
 }

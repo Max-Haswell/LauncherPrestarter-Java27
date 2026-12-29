@@ -579,6 +579,27 @@ fn cleanup_preserves_java_without_our_manifest() {
     assert!(!s.store.join("prestarter-java27.json").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn cleanup_does_not_remove_java_through_a_symlinked_updates_folder() {
+    let s = Scene::new("cleanup-updates-link");
+    let owned = s.our_java("27.0.1.1");
+    let updates = s.store.join("updates");
+    let external = s.root.join("external-updates");
+    fs::rename(&updates, &external).unwrap();
+    std::os::unix::fs::symlink(&external, &updates).unwrap();
+    let external_runtime = external.join(owned.file_name().unwrap());
+
+    // The manifest deliberately names the lexical path `store/updates/<runtime>`. Following its
+    // intermediate symlink must not turn that path into permission to delete external Java.
+    let target = s.our_folder("27.0.1.1");
+    let store = s.store.clone();
+    pretend(move || crate::runner::remove_java_in_use(&store, &target));
+
+    assert!(external_runtime.join("bin").is_dir(), "the external runtime must be preserved");
+    assert!(s.store.join("prestarter-java27.json").is_file(), "the ownership record must be preserved");
+}
+
 #[test]
 fn cleanup_only_removes_the_java_named_by_our_manifest() {
     let s = Scene::new("cleanup-manifest-owner");
