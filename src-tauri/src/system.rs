@@ -559,18 +559,23 @@ pub fn java_release_version(release: &str) -> Option<String> {
     })
 }
 
-/// Split a Java version into its base and optional build metadata. `+`, `_` and `-`
-/// spellings occur in release files and server manifests.
-fn version_parts(version: &str) -> (&str, Option<String>) {
-    if let Some(index) = version.find(['+', '_', '-']) {
+/// Split a Java version into its base and optional build metadata. `+` and `_` are build
+/// separators; a numeric `-5` spelling is accepted as well. An alphabetic qualifier such as
+/// `-beta` or `-ea` remains part of the base version and must not be treated as a build number.
+pub(crate) fn version_parts(version: &str) -> (&str, Option<String>) {
+    let metadata = version.find(['+', '_']);
+    let dashed_build = version.find('-').filter(|index| {
+        *index + 1 < version.len() && version[*index + 1..].bytes().all(|b| b.is_ascii_digit())
+    });
+    let index = match (metadata, dashed_build) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(index), None) | (None, Some(index)) => Some(index),
+        (None, None) => None,
+    };
+    if let Some(index) = index {
         (
             &version[..index],
-            Some(
-                version[index + 1..]
-                    .replace('_', "+")
-                    .replace('-', "+")
-                    .to_ascii_lowercase(),
-            ),
+            Some(version[index + 1..].replace('_', "+").to_ascii_lowercase()),
         )
     } else {
         (version, None)
@@ -846,6 +851,9 @@ mod tests {
         assert!(versions_match("27.0.1.1+5", "27.0.1.1_5"));
         assert!(versions_match("27.0.1.1-5", "27.0.1.1+5"));
         assert!(versions_match("27.0.1.1", "27.0.1.1-5"));
+        assert!(versions_match("27.0.1.1-beta+5", "27.0.1.1-beta_5"));
+        assert!(!versions_match("27.0.1.1-beta", "27.0.1.1"));
+        assert!(!versions_match("27.0.1.1-ea", "27.0.1.1+5"));
         assert!(!versions_match("27.0.1.1-5", "27.0.1.1-6"));
         assert!(!versions_match("27.0.1.1+5", "27.0.1.1+6"));
         assert!(!versions_match("27.0.1.1+", "27.0.1.1"));

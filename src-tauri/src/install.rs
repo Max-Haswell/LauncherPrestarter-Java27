@@ -217,9 +217,9 @@ pub(crate) fn ensure_directory(path: &Path) -> Result<()> {
 
 /// `updates/jre-<version without build number>-<platform>` inside the store.
 fn java_dir(store: &Path, manifest: &Manifest) -> PathBuf {
-    // All supported build spellings occur in server manifests and Java release files. Build
-    // metadata does not identify a different installation directory.
-    let version = manifest.version.split(['+', '_', '-']).next().unwrap_or_default();
+    // Build metadata does not identify a different installation directory. Use the same parser
+    // as version comparison so a numeric `-5` and `+5` cannot select different runtimes.
+    let version = crate::system::version_parts(&manifest.version).0;
     store.join("updates").join(format!("jre-{version}-{}", java_dir_suffix()))
 }
 
@@ -1815,9 +1815,12 @@ mod tests {
         underscore.version = "27.0.1.1_5".into();
         let mut dashed = plus.clone();
         dashed.version = "27.0.1.1-5".into();
+        let mut qualifier = plus.clone();
+        qualifier.version = "27.0.1.1-beta".into();
 
         assert_eq!(java_dir(store, &plus), java_dir(store, &underscore));
         assert_eq!(java_dir(store, &plus), java_dir(store, &dashed));
+        assert_ne!(java_dir(store, &plus), java_dir(store, &qualifier));
         assert!(java_dir(store, &underscore).ends_with(format!("jre-27.0.1.1-{}", java_dir_suffix())));
     }
 
